@@ -1104,7 +1104,7 @@ class FirmwareSafetyContractTests(unittest.TestCase):
         self.assertLess(calculate_at, commit_at)
 
     def test_flash_persistence_releases_effect_mutex_before_programming(self):
-        save = self.effects.split("void EffectsCalculator::saveFlash(uint8_t* globalGainSnapshot)", 1)[1].split("void EffectsCalculator::checkFilterCoeff", 1)[0]
+        save = self.effects.split("void EffectsCalculator::saveFlash(uint8_t* globalGainSnapshot, int* writeErrorsOut)", 1)[1].split("void EffectsCalculator::checkFilterCoeff", 1)[0]
         c_save = self.ffb_task.split('extern "C" int ffb_save_flash(void)', 1)[1].split('extern "C" int ffb_save_writes', 1)[0]
         unlock_marker = "// Flash programming starts after the effect state snapshot is unlocked."
         self.assertIn(unlock_marker, save)
@@ -1120,7 +1120,7 @@ class FirmwareSafetyContractTests(unittest.TestCase):
         self.assertLess(snapshot.index("EffectsStateGuard state_lock(*s_effects_calc)"),
                         snapshot.index("axisSnapshot.rangeDegrees = s_axis_raw->rangeDegrees_"))
         self.assertNotIn("s_axis_raw->", flash_programming)
-        self.assertIn("saveFlash(&master_gain_snapshot)", c_save)
+        self.assertIn("saveFlash(&master_gain_snapshot, &fx_errors)", c_save)
 
     def test_ffb_thread_exposes_loop_timing_and_one_ms_overruns(self):
         self.assertIn("s_ffb_loop_last_us", self.ffb_task)
@@ -1953,6 +1953,145 @@ class FirmwareSafetyContractTests(unittest.TestCase):
         )[0]
         self.assertIn("float sqr = (phase_norm < 0.5f) ? magnitude : -magnitude;", sq_branch)
         self.assertNotIn("int32_t sqr", sq_branch)
+
+    def test_brake_resistor_thermal_guard_trips_on_idle_ramp_and_continuous_overheat(self):
+        guard_h = (ROOT / "inc" / "brake_thermal_guard.h").read_text(encoding="utf-8")
+        odrive_root = ROOT.parent / "ODrive-fw-v0.5.6" / "ODrive-fw-v0.5.6" / "Firmware"
+        low_level = (odrive_root / "MotorControl" / "low_level.cpp").read_text(encoding="utf-8")
+
+        self.assertIn("struct BrakeThermalGuard", guard_h)
+        self.assertIn("IDLE_RAMP_TRIP_SECONDS", guard_h)
+        self.assertIn("THERMAL_TRIP_DUTY_SECONDS", guard_h)
+        self.assertIn('#include "brake_thermal_guard.h"', low_level)
+
+        update_brake = function_body(low_level, "void update_brake_current()")
+        self.assertIn("any_motor_armed", update_brake)
+        self.assertIn("s_brake_thermal_guard.step(", update_brake)
+        self.assertIn("odrv.disarm_with_error(ODrive::ERROR_DC_BUS_OVER_VOLTAGE);", update_brake)
+        arm_brake = function_body(low_level, "void safety_critical_arm_brake_resistor()")
+        disarm_brake = function_body(low_level, "void safety_critical_disarm_brake_resistor()")
+        self.assertIn("s_brake_thermal_guard.reset();", arm_brake)
+        self.assertIn("s_brake_thermal_guard.reset();", disarm_brake)
+
+        # Behavioral simulation of the guard math (8 kHz, dt = 125 us):
+        dt = 0.000125
+        idle_thresh = 0.05
+        idle_trip_s = 0.5
+        safe_duty = 0.25
+        trip_duty_s = 1.5
+
+        def run_sim(steps, duty, armed):
+            idle_s = 0.0
+            therm = 0.0
+            for i in range(steps):
+                if not armed and duty > idle_thresh:
+                    idle_s += dt
+                    if idle_s >= idle_trip_s:
+                        return ("idle_trip", (i + 1) * dt)
+                else:
+                    idle_s = max(0.0, idle_s - dt)
+                therm = max(0.0, therm + (duty - safe_duty) * dt)
+                if therm >= trip_duty_s:
+                    return ("thermal_trip", (i + 1) * dt)
+            return ("ok", steps * dt)
+
+        # 1) Stuck ramp while IDLE (e.g. vbusdiv 18->19, 71% duty): trips at 0.5 s
+        kind, elapsed = run_sim(8000, 0.71, armed=False)
+        self.assertEqual(kind, "idle_trip")
+        self.assertAlmostEqual(elapsed, 0.5, places=2)
+
+        # 2) Stuck high duty while armed (95% duty): trips in ~2.14 s before overheat
+        kind, elapsed = run_sim(24000, 0.95, armed=True)
+        self.assertEqual(kind, "thermal_trip")
+        self.assertLess(elapsed, 2.5)
+
+        # 3) Aggressive real FFB 300 ms 95% regen slam while armed: NEVER false-trips
+        kind, _ = run_sim(int(0.30 / dt), 0.95, armed=True)
+        self.assertEqual(kind, "ok")
+
+        # 4) Sustained mild 20% braking while armed: NEVER false-trips
+        kind, _ = run_sim(80000, 0.20, armed=True)
+        self.assertEqual(kind, "ok")
+
+    def test_vbusdiv_preserved_on_layout_migration_and_guards_ramp_on_reset_or_runtime_change(self):
+        odrive_root = ROOT.parent / "ODrive-fw-v0.5.6" / "ODrive-fw-v0.5.6" / "Firmware"
+        main_cpp = (odrive_root / "MotorControl" / "main.cpp").read_text(encoding="utf-8")
+        bridge_h = (ROOT / "inc" / "odrive_bridge.h").read_text(encoding="utf-8")
+        bridge_cpp = (ROOT / "src" / "odrive_bridge.cpp").read_text(encoding="utf-8")
+
+        # 1) Boot EEPROM layout migration preserves valid ADR_VBUS_DIVIDER before EE_Format
+        early_init = function_body(self.ffb_task, 'extern "C" void ffb_init_storage_early(void)')
+        read_before_format = early_init.index("EE_ReadVariable(ADR_VBUS_DIVIDER, &preserved_vbusdiv)")
+        ee_format_idx = early_init.index("EE_Format();")
+        rewrite_after_format = early_init.index("EE_WriteVariable(ADR_VBUS_DIVIDER, preserved_vbusdiv)")
+        self.assertLess(read_before_format, ee_format_idx)
+        self.assertLess(ee_format_idx, rewrite_after_format)
+        self.assertIn("s_vbusdiv_reset_to_default", early_init)
+
+        # 2) main.cpp disables stale ODrive overvoltage ramp on boot if vbusdiv fell back to default
+        rtos_main = function_body(main_cpp, "static void rtos_main(void*)")
+        early_call = rtos_main.index("ffb_init_storage_early();")
+        guard_call = rtos_main.index("ffb_vbusdiv_was_reset_to_default()")
+        adc_start = rtos_main.index("start_general_purpose_adc();")
+        self.assertLess(early_call, guard_call)
+        self.assertLess(guard_call, adc_start)
+        self.assertIn("odrv.config_.enable_dc_bus_overvoltage_ramp = false;", rtos_main)
+
+        # 3) Runtime sys.vbusdiv change checks ramp safety BEFORE updating g_vbus_voltage_scale
+        set_div = function_body(self.ffb_task, 'extern "C" void ffb_set_vbus_divider(int v) {')
+        guard_idx = set_div.index("odrive_bridge_guard_vbusdiv_change(")
+        store_idx = set_div.index("g_vbus_voltage_scale.store(")
+        self.assertLess(guard_idx, store_idx)
+        self.assertIn("void odrive_bridge_guard_vbusdiv_change(float predicted_vbus);", bridge_h)
+        guard_fn = function_body(bridge_cpp, 'extern "C" void odrive_bridge_guard_vbusdiv_change(float predicted_vbus)')
+        self.assertIn("odrv.config_.enable_dc_bus_overvoltage_ramp = false;", guard_fn)
+
+    def test_overvoltage_ramp_cannot_be_set_or_booted_below_live_vbus(self):
+        odrive_root = ROOT.parent / "ODrive-fw-v0.5.6" / "ODrive-fw-v0.5.6" / "Firmware"
+        ascii_cpp = (odrive_root / "communication" / "ascii_protocol.cpp").read_text(encoding="utf-8")
+        main_cpp = (odrive_root / "MotorControl" / "main.cpp").read_text(encoding="utf-8")
+
+        write_fn = function_body(ascii_cpp, "void AsciiProtocol::cmd_write_property(char * pStr, bool use_checksum)")
+        self.assertIn('strcmp(name, "config.dc_bus_overvoltage_ramp_start")', write_fn)
+        self.assertIn('strcmp(name, "config.dc_bus_overvoltage_ramp_end")', write_fn)
+        self.assertIn('strcmp(name, "config.enable_dc_bus_overvoltage_ramp")', write_fn)
+        self.assertIn("vbus_voltage + 0.5f", write_fn)
+        self.assertIn("invalid value:", write_fn)
+
+        rtos_main = function_body(main_cpp, "static void rtos_main(void*)")
+        self.assertIn("odrv.config_.dc_bus_overvoltage_ramp_start <= vbus_voltage + 0.5f", rtos_main)
+        self.assertIn("odrv.config_.enable_dc_bus_overvoltage_ramp = false;", rtos_main)
+
+    def test_save_configuration_no_reboot_resyncs_timers_and_exposes_sys_savenvm(self):
+        odrive_root = ROOT.parent / "ODrive-fw-v0.5.6" / "ODrive-fw-v0.5.6" / "Firmware"
+        main_cpp = (odrive_root / "MotorControl" / "main.cpp").read_text(encoding="utf-8")
+        nvm_hpp = (odrive_root / "MotorControl" / "nvm_config.hpp").read_text(encoding="utf-8")
+        bridge_h = (ROOT / "inc" / "odrive_bridge.h").read_text(encoding="utf-8")
+        bridge_cpp = (ROOT / "src" / "odrive_bridge.cpp").read_text(encoding="utf-8")
+
+        no_reboot = function_body(main_cpp, "bool ODrive::save_configuration_no_reboot(void)")
+        self.assertIn("axis.motor_.is_armed_", no_reboot)
+        self.assertIn("config_manager.finish_store()", no_reboot)
+        self.assertNotIn("NVIC_SystemReset()", no_reboot)
+        self.assertIn("board_resync_timers_after_flash();", no_reboot)
+        resync_fn = function_body(self.board, "void board_resync_timers_after_flash(void)")
+        self.assertIn("counting_down_ = (TIM8->CR1 & TIM_CR1_DIR) != 0;", resync_fn)
+        self.assertIn("NVIC_ClearPendingIRQ(ControlLoop_IRQn);", resync_fn)
+
+        prep = function_body(nvm_hpp, "bool prepare_store()")
+        self.assertIn("store_state == kStoreStateFailed", prep)
+
+        self.assertIn("int odrive_bridge_save_nvm_no_reboot(void);", bridge_h)
+        self.assertIn("odrv.save_configuration_no_reboot()", bridge_cpp)
+        self.assertIn('{ "sys",   "savenvm",', self.commands)
+        self.assertIn('"ERR:armed"', self.commands)
+
+        save_fx = function_body(self.effects, "void EffectsCalculator::saveFlash(uint8_t* globalGainSnapshot, int* writeErrorsOut)")
+        self.assertIn("if (!Flash_Write(", save_fx)
+        self.assertIn("if (writeErrorsOut) *writeErrorsOut = errors;", save_fx)
+        save_ffb = function_body(self.ffb_task, 'extern "C" int ffb_save_flash(void)')
+        self.assertIn("s_effects_calc->saveFlash(&master_gain_snapshot, &fx_errors);", save_ffb)
+        self.assertIn("s_last_save_errors += fx_errors;", save_ffb)
 
 
 if __name__ == "__main__":

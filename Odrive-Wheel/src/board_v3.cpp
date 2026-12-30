@@ -479,6 +479,17 @@ void TIM5_IRQHandler(void) {
 volatile uint32_t timestamp_ = 0;
 volatile bool counting_down_ = false;
 
+// Resync timer/ADC ISR flags after a flash write stall inside CRITICAL_SECTION()
+// so resuming interrupts in IDLE does not latch spurious timing faults.
+void board_resync_timers_after_flash(void) {
+    __HAL_TIM_CLEAR_IT(&htim8, TIM_IT_UPDATE);
+    NVIC_ClearPendingIRQ(ControlLoop_IRQn);
+    counting_down_ = (TIM8->CR1 & TIM_CR1_DIR) != 0;
+    ADC1->SR = ~(ADC_SR_JEOC);
+    ADC2->SR = ~(ADC_SR_EOC | ADC_SR_JEOC | ADC_SR_OVR);
+    ADC3->SR = ~(ADC_SR_EOC | ADC_SR_JEOC | ADC_SR_OVR);
+}
+
 void TIM8_UP_TIM13_IRQHandler(void) {
     COUNT_IRQ(TIM8_UP_TIM13_IRQn);
     

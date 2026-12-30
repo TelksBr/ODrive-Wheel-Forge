@@ -40,6 +40,15 @@ float odrive_bridge_get_torque_output(void);
 // completa a tríade pro overlay HID-only computar P_brake real a 1 kHz.
 float odrive_bridge_get_brake_resistor_current(void);
 
+// Proteção ao alterar sys.vbusdiv em runtime: se a tensão estimada com o novo
+// divisor cruzar dc_bus_overvoltage_ramp_start, desabilita a rampa em RAM antes
+// de aplicar a nova escala para impedir aquecimento contínuo do resistor de freio.
+void odrive_bridge_guard_vbusdiv_change(float predicted_vbus);
+
+// Grava a NVM do ODrive na Flash (S10/S11) SEM reiniciar a placa.
+// Requer motor desarmado (IDLE). Retorna: 1=OK, -1=motor armado, 0=falha flash.
+int odrive_bridge_save_nvm_no_reboot(void);
+
 // Leituras térmicas em °C (Onboard FET thermistor e Offboard Motor thermistor).
 float odrive_bridge_get_fet_temp(void);
 float odrive_bridge_get_motor_temp(void);

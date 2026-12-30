@@ -770,7 +770,7 @@ void EffectsCalculator::restoreFlash()
 }
 
 // Saves parameters to flash
-void EffectsCalculator::saveFlash(uint8_t* globalGainSnapshot)
+void EffectsCalculator::saveFlash(uint8_t* globalGainSnapshot, int* writeErrorsOut)
 {
 	effect_gain_t gainSnapshot;
 	effect_biquad_t filterSnapshot[2];
@@ -787,41 +787,43 @@ void EffectsCalculator::saveFlash(uint8_t* globalGainSnapshot)
 	}
 
 	// Flash programming starts after the effect state snapshot is unlocked.
+	int errors = 0;
 	uint16_t filterStorage;
 
 	// save CF biquad
 	filterStorage = (uint16_t)filterSnapshot[0].constant.freq & 0x1FF;
 	filterStorage |= ( (uint16_t)filterSnapshot[0].constant.q & 0x7F ) << 9 ;
-	Flash_Write(ADR_FFB_CF_FILTER, filterStorage);
+	if (!Flash_Write(ADR_FFB_CF_FILTER, filterStorage)) errors++;
 
 	if(filterProfileSnapshot == CUSTOM_PROFILE_ID){ // Only attempt saving if custom profile active
 		// save Friction biquad
 		filterStorage = (uint16_t)filterSnapshot[CUSTOM_PROFILE_ID].friction.freq & 0x1FF;
 		filterStorage |= ( (uint16_t)filterSnapshot[CUSTOM_PROFILE_ID].friction.q & 0x7F ) << 9 ;
-		Flash_Write(ADR_FFB_FR_FILTER, filterStorage);
+		if (!Flash_Write(ADR_FFB_FR_FILTER, filterStorage)) errors++;
 
 		// save Damper biquad
 		filterStorage = (uint16_t)filterSnapshot[CUSTOM_PROFILE_ID].damper.freq & 0x1FF;
 		filterStorage |= ( (uint16_t)filterSnapshot[CUSTOM_PROFILE_ID].damper.q & 0x7F ) << 9 ;
-		Flash_Write(ADR_FFB_DA_FILTER, filterStorage);
+		if (!Flash_Write(ADR_FFB_DA_FILTER, filterStorage)) errors++;
 
 		// save Inertia biquad
 		filterStorage = (uint16_t)filterSnapshot[CUSTOM_PROFILE_ID].inertia.freq & 0x1FF;
 		filterStorage |= ( (uint16_t)filterSnapshot[CUSTOM_PROFILE_ID].inertia.q & 0x7F ) << 9 ;
-		Flash_Write(ADR_FFB_IN_FILTER, filterStorage);
+		if (!Flash_Write(ADR_FFB_IN_FILTER, filterStorage)) errors++;
 	}
 
 	// save the effect gain
 	uint16_t effects = gainSnapshot.inertia | (gainSnapshot.friction << 8);
-	Flash_Write(ADR_FFB_EFFECTS1, effects);
+	if (!Flash_Write(ADR_FFB_EFFECTS1, effects)) errors++;
 
 	effects = gainSnapshot.spring | (gainSnapshot.damper << 8);
-	Flash_Write(ADR_FFB_EFFECTS2, effects);
+	if (!Flash_Write(ADR_FFB_EFFECTS2, effects)) errors++;
 
 	// save the friction rampup zone
 	effects = frictionRampupSnapshot | (filterProfileSnapshot << 8);
-	Flash_Write(ADR_FFB_EFFECTS3, effects);
+	if (!Flash_Write(ADR_FFB_EFFECTS3, effects)) errors++;
 
+	if (writeErrorsOut) *writeErrorsOut = errors;
 }
 
 void EffectsCalculator::checkFilterCoeff(biquad_constant_t *filter, uint32_t freq,uint8_t q)

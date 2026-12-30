@@ -182,9 +182,26 @@ extern "C" int ffb_save_writes(void);
 extern "C" int ffb_save_errors(void);
 static int h_sys_save(uint8_t, CmdType t, const char*, char *r, size_t s) {
     if (t != CMD_TYPE_EXEC && t != CMD_TYPE_GET) return -1;
+    if (odrive_bridge_motor_is_armed()) {
+        strncpy(r, "ERR:armed", s);
+        return -1;
+    }
     int ok = ffb_save_flash();
     strncpy(r, ok ? "OK" : "FAIL", s);
     return ok ? 0 : -1;
+}
+
+// sys.savenvm! — persiste NVM do ODrive (S10/S11) SEM reiniciar a placa.
+// Requer motor em IDLE; retorna OK, ERR:armed ou FAIL.
+static int h_sys_savenvm(uint8_t, CmdType t, const char*, char *r, size_t s) {
+    if (t != CMD_TYPE_EXEC && t != CMD_TYPE_GET) return -1;
+    int rc = odrive_bridge_save_nvm_no_reboot();
+    if (rc < 0) {
+        strncpy(r, "ERR:armed", s);
+        return -1;
+    }
+    strncpy(r, rc > 0 ? "OK" : "FAIL", s);
+    return rc > 0 ? 0 : -1;
 }
 
 // sys.savestat — diagnóstico do último save: writes / errors. Se errors > 0
@@ -1083,7 +1100,8 @@ const CmdEntry cmdtable[] = {
     { "sys",   "vint",         h_sys_vint },          // VBUS interno em mV
     { "sys",   "vext",         h_sys_vext },          // tensão externa
     { "sys",   "heap",         h_sys_heap },          // free heap
-    { "sys",   "save",         h_sys_save },          // persist config
+    { "sys",   "save",         h_sys_save },          // persist FFB EEPROM
+    { "sys",   "savenvm",      h_sys_savenvm },       // persist ODrive NVM without reboot
     { "sys",   "savestat",     h_sys_savestat },      // diag last save
     { "sys",   "eetest",       h_sys_eetest },        // EEPROM low-level test
     { "sys",   "eedump",       h_sys_eedump },        // EEPROM raw status

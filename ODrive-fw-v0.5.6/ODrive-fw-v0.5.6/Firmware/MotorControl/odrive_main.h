@@ -176,6 +176,7 @@ static Stm32Gpio get_gpio(size_t gpio_num) {
 class ODrive : public ODriveIntf {
 public:
     bool save_configuration() override;
+    bool save_configuration_no_reboot();
     void erase_configuration() override;
     void reboot() override { NVIC_SystemReset(); }
     void enter_dfu_mode() override;

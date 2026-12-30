@@ -108,6 +108,9 @@ public:
      * @brief Starts preparation of a new store operation.
      */
     bool prepare_store() {
+        if (store_state == kStoreStateFailed) {
+            store_state = kStoreStateIdle;
+        }
         if (store_state != kStoreStateIdle) {
             // it might be possible to restart the store process from other states but let's be safe
             return (store_state = kStoreStateFailed), false;

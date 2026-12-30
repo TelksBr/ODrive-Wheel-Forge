@@ -16,6 +16,7 @@
 #include <utils.hpp>
 
 #include "odrive_main.h"
+#include "brake_thermal_guard.h"
 
 /* Private defines -----------------------------------------------------------*/
 
@@ -36,6 +37,7 @@ float ibus_ = 0.0f; // exposed for monitoring only
 bool brake_resistor_armed = false;
 bool brake_resistor_saturated = false;
 float brake_resistor_current = 0.0f;
+static BrakeThermalGuard s_brake_thermal_guard{};
 static_assert(std::atomic<float>::is_always_lock_free,
               "FFB bus telemetry snapshots must be lock-free in interrupt context");
 static std::atomic<float> s_ffb_vbus_voltage_snapshot_{12.0f};
@@ -89,6 +91,7 @@ void safety_critical_arm_brake_resistor() {
             axes[i].motor_.I_bus_ = 0.0f;
         }
         brake_resistor_armed = true;
+        s_brake_thermal_guard.reset();
 #if HW_VERSION_MAJOR == 3
         htim2.Instance->CCR3 = 0;
         htim2.Instance->CCR4 = TIM_APB1_PERIOD_CLOCKS + 1;
@@ -105,6 +108,7 @@ void safety_critical_disarm_brake_resistor() {
 
     CRITICAL_SECTION() {
         brake_resistor_armed = false;
+        s_brake_thermal_guard.reset();
 #if HW_VERSION_MAJOR == 3
         htim2.Instance->CCR3 = 0;
         htim2.Instance->CCR4 = TIM_APB1_PERIOD_CLOCKS + 1;
@@ -346,8 +350,10 @@ extern "C" float low_level_ffb_get_brake_current_snapshot(void) {
 // brake resistor PWM accordingly.
 void update_brake_current() {
     float Ibus_sum = 0.0f;
+    bool any_motor_armed = false;
     for (size_t i = 0; i < AXIS_COUNT; ++i) {
         if (axes[i].motor_.is_armed_) {
+            any_motor_armed = true;
             Ibus_sum += axes[i].motor_.I_bus_;
         }
     }
@@ -381,12 +387,19 @@ void update_brake_current() {
         // Duty limit at 95% to allow bootstrap caps to charge
         brake_duty = std::clamp(brake_duty, 0.0f, 0.95f);
 
+        // Guard against stuck overvoltage ramp / miscalibrated vbusdiv cooking the brake resistor.
+        if (brake_resistor_armed && s_brake_thermal_guard.step(brake_duty, any_motor_armed, CURRENT_MEAS_PERIOD)) {
+            odrv.disarm_with_error(ODrive::ERROR_DC_BUS_OVER_VOLTAGE);
+            return;
+        }
+
         // This cannot result in NaN (safe for race conditions) because we check
         // brake_resistance != 0 further up.
         brake_current = brake_duty * vbus_voltage / odrv.config_.brake_resistance;
         Ibus_sum += brake_duty * vbus_voltage / odrv.config_.brake_resistance;
     } else {
         brake_duty = 0;
+        s_brake_thermal_guard.reset();
     }
 
     brake_resistor_current = brake_current;

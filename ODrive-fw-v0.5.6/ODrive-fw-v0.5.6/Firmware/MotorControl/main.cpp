@@ -29,6 +29,8 @@ extern "C" void odrive_bridge_start_enc_thread(void);
 // do_fast_checks() pode disparar OVER_VOLTAGE transiente antes do
 // ffb_task_init corrigir o scale.
 extern "C" void ffb_init_storage_early(void);
+extern "C" int  ffb_vbusdiv_was_reset_to_default(void);
+extern "C" void board_resync_timers_after_flash(void);
 
 #if defined(STM32F405xx)
 // Place FreeRTOS heap in core coupled memory for better performance
@@ -167,6 +169,48 @@ static bool config_apply_all() {
                && motors[i].motor_thermistor_.apply_config()
                && axes[i].apply_config();
     }
+    return success;
+}
+
+bool ODrive::save_configuration_no_reboot(void) {
+    bool success = false;
+
+    CRITICAL_SECTION() {
+        bool any_armed = std::any_of(axes.begin(), axes.end(),
+            [](auto& axis){ return axis.motor_.is_armed_; });
+        if (any_armed) {
+            return false;
+        }
+
+        const bool brake_was_armed = brake_resistor_armed;
+#if HW_VERSION_MAJOR == 3
+        htim2.Instance->CCR3 = 0;
+        htim2.Instance->CCR4 = TIM_APB1_PERIOD_CLOCKS + 1;
+#endif
+
+        size_t config_size = 0;
+        success = config_manager.prepare_store()
+               && config_write_all()
+               && config_manager.start_store(&config_size)
+               && config_write_all()
+               && config_manager.finish_store();
+
+        // Resync timer/ADC ISR flags after flash stall so resuming interrupts
+        // in IDLE does not latch spurious TIMER_UPDATE_MISSED / BAD_TIMING errors.
+        board_resync_timers_after_flash();
+
+        if (brake_was_armed && odrv.config_.enable_brake_resistor) {
+            safety_critical_arm_brake_resistor();
+        }
+    }
+
+    if (success) {
+        for (size_t i = 0; i < AXIS_COUNT; ++i) {
+            motors[i].update_current_controller_gains();
+            encoders[i].update_pll_gains();
+        }
+    }
+
     return success;
 }
 
@@ -546,6 +590,14 @@ static void rtos_main(void*) {
     // chance de corrigir o scale.
     ffb_init_storage_early();
 
+    // Segurança pós-update/reset de EEPROM FFB: se sys.vbusdiv caiu no default
+    // (19) sem valor salvo recuperável, desabilita em RAM uma eventual rampa de
+    // sobretensão herdada da NVM do ODrive para impedir que o resistor de freio
+    // ligue continuamente no boot com leitura de VBUS ainda não conferida.
+    if (ffb_vbusdiv_was_reset_to_default() && odrv.config_.enable_dc_bus_overvoltage_ramp) {
+        odrv.config_.enable_dc_bus_overvoltage_ramp = false;
+    }
+
     // Start ADC for temperature measurements and user measurements
     start_general_purpose_adc();
 
@@ -599,6 +651,15 @@ static void rtos_main(void*) {
 
     for (auto& axis: axes) {
         axis.sensorless_estimator_.error_ &= ~SensorlessEstimator::ERROR_UNKNOWN_CURRENT_MEASUREMENT;
+    }
+
+    // Boot safety guard: if a persisted overvoltage ramp sits at or below the
+    // live PSU voltage (e.g. PSU swapped or stale NVM), disable the ramp in RAM
+    // before arming axes so the brake resistor cannot continuously overheat.
+    if (odrv.config_.enable_dc_bus_overvoltage_ramp &&
+        vbus_voltage > 5.0f &&
+        odrv.config_.dc_bus_overvoltage_ramp_start <= vbus_voltage + 0.5f) {
+        odrv.config_.enable_dc_bus_overvoltage_ramp = false;
     }
 
     // Start state machine threads. Each thread will go through various calibration

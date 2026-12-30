@@ -119,6 +119,24 @@ extern "C" float odrive_bridge_get_brake_resistor_current(void) {
     return low_level_ffb_get_brake_current_snapshot();
 }
 
+extern "C" void odrive_bridge_guard_vbusdiv_change(float predicted_vbus) {
+    if (!odrv.config_.enable_dc_bus_overvoltage_ramp) {
+        return;
+    }
+    if (predicted_vbus >= odrv.config_.dc_bus_overvoltage_ramp_start - 0.25f) {
+        odrv.config_.enable_dc_bus_overvoltage_ramp = false;
+    }
+}
+
+extern "C" int odrive_bridge_save_nvm_no_reboot(void) {
+    for (auto& axis : axes) {
+        if (axis.motor_.is_armed_) {
+            return -1;
+        }
+    }
+    return odrv.save_configuration_no_reboot() ? 1 : 0;
+}
+
 extern "C" float odrive_bridge_get_fet_temp(void) {
     return axes[0].motor_.fet_thermistor_.temperature_;
 }

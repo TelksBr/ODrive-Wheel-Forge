@@ -644,6 +644,15 @@ static volatile uint16_t s_boot_ee_init_rc = 0xFFFF;
 // chamado por main.cpp antes do ADC começar E também por ffb_task_init()
 // como fallback se o early call não rodou.
 static bool s_storage_initialized = false;
+// True quando a EEPROM FFB precisou ser formatada no boot sem conseguir
+// recuperar um ADR_VBUS_DIVIDER válido (ex.: primeiro flash / setores S1+S2
+// apagados). Usado por main.cpp para desabilitar rampa de sobretensão herdada
+// da NVM do ODrive até o usuário calibrar vbusdiv.
+static bool s_vbusdiv_reset_to_default = false;
+
+extern "C" int ffb_vbusdiv_was_reset_to_default(void) {
+    return s_vbusdiv_reset_to_default ? 1 : 0;
+}
 
 // Inicialização CRÍTICA da EEPROM emulada + carga do vbus_divider.
 // Esta função PRECISA ser chamada ANTES de start_general_purpose_adc() em
@@ -682,11 +691,26 @@ extern "C" void ffb_init_storage_early(void) {
                             (rc == NO_VALID_PAGE) ||
                             (rc == 0 && stored_version != EE_LAYOUT_VERSION);
         if (needs_format) {
+            // Preserva ADR_VBUS_DIVIDER em migrações de layout (EE_LAYOUT_VERSION)
+            // para evitar que um update de firmware volte vbusdiv ao default 19 e
+            // dispare a rampa do resistor de freio contra uma NVM antiga do ODrive.
+            uint16_t preserved_vbusdiv = 0xFFFF;
+            bool has_preserved_vbusdiv = false;
+            if (s_boot_ee_init_rc == 0 && rc == 0) {
+                uint16_t v_rc = EE_ReadVariable(ADR_VBUS_DIVIDER, &preserved_vbusdiv);
+                has_preserved_vbusdiv = (v_rc == 0 && preserved_vbusdiv >= 1 && preserved_vbusdiv <= 50);
+            }
+
             __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP    | FLASH_FLAG_OPERR  |
                                    FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
                                    FLASH_FLAG_PGSERR | FLASH_FLAG_PGPERR);
             EE_Format();
             EE_WriteVariable(ADR_FLASH_VERSION, EE_LAYOUT_VERSION);
+            if (has_preserved_vbusdiv) {
+                EE_WriteVariable(ADR_VBUS_DIVIDER, preserved_vbusdiv);
+            } else {
+                s_vbusdiv_reset_to_default = true;
+            }
         }
     }
     HAL_FLASH_Lock();
@@ -1340,7 +1364,9 @@ extern "C" int ffb_save_flash(void) {
     // após Phase 3.13 — cada chamada de EE_Init pode triggerar erase em estados
     // raros (VALID+VALID transitório), o que adiciona latência e complexidade.
     uint8_t master_gain_snapshot = 0;
-    s_effects_calc->saveFlash(&master_gain_snapshot); // snapshot curto; flash grava sem mutex FFB
+    int fx_errors = 0;
+    s_effects_calc->saveFlash(&master_gain_snapshot, &fx_errors); // snapshot curto; flash grava sem mutex FFB
+    s_last_save_errors += fx_errors;
 
     // Master gain (global_gain) — não está no saveFlash do EffectsCalculator.
     // Registrado em VirtAddVarTab (ADR_FFB_MASTER_GAIN) para sobreviver a page-swap.
@@ -1575,6 +1601,12 @@ extern "C" int ffb_get_vbus_divider(void) { return (int)s_vbus_divider; }
 extern "C" void ffb_set_vbus_divider(int v) {
     if (v < 1)  v = 1;
     if (v > 50) v = 50;
+    const uint8_t old_div = s_vbus_divider;
+    if (s_storage_initialized && old_div > 0 && v != (int)old_div) {
+        const float current_vbus = odrive_bridge_get_vbus();
+        const float predicted_vbus = current_vbus * ((float)v / (float)old_div);
+        odrive_bridge_guard_vbusdiv_change(predicted_vbus);
+    }
     s_vbus_divider = (uint8_t)v;
     g_vbus_voltage_scale.store(
         3.3f * (float)s_vbus_divider / 4096.0f,

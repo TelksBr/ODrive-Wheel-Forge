@@ -624,6 +624,33 @@ void AsciiProtocol::cmd_write_property(char * pStr, bool use_checksum) {
         if (!type_info) {
             respond(use_checksum, "invalid property");
         } else {
+            // Hardware safety guard: refuse configuring or enabling the DC bus
+            // overvoltage brake ramp at/below the live measured vbus_voltage,
+            // which would immediately dump continuous power into the brake resistor.
+            if (vbus_voltage > 5.0f) {
+                if (strcmp(name, "config.dc_bus_overvoltage_ramp_start") == 0) {
+                    char* endptr = nullptr;
+                    float new_start = strtof(value, &endptr);
+                    if (endptr != value && new_start <= vbus_voltage + 0.5f) {
+                        respond(use_checksum, "invalid value: ramp_start must be > vbus");
+                        return;
+                    }
+                } else if (strcmp(name, "config.dc_bus_overvoltage_ramp_end") == 0) {
+                    char* endptr = nullptr;
+                    float new_end = strtof(value, &endptr);
+                    if (endptr != value && new_end <= vbus_voltage + 0.5f) {
+                        respond(use_checksum, "invalid value: ramp_end must be > vbus");
+                        return;
+                    }
+                } else if (strcmp(name, "config.enable_dc_bus_overvoltage_ramp") == 0) {
+                    bool enabling = (value[0] == '1' || value[0] == 't' || value[0] == 'T');
+                    if (enabling && odrv.config_.dc_bus_overvoltage_ramp_start <= vbus_voltage + 0.5f) {
+                        respond(use_checksum, "invalid value: ramp_start <= vbus");
+                        return;
+                    }
+                }
+            }
+
             bool success = type_info->set_string(property, value, sizeof(value));
             if (!success) {
                 respond(use_checksum, "not implemented");

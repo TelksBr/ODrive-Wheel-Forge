@@ -111,7 +111,7 @@ public:
 	const ClassIdentifier getInfo();
 	const ClassType getClassType() {return ClassType::Internal;};
 
-	void saveFlash(uint8_t* globalGainSnapshot = nullptr);
+	void saveFlash(uint8_t* globalGainSnapshot = nullptr, int* writeErrorsOut = nullptr);
 	void restoreFlash();
 
 	bool isActive();
