@@ -8,6 +8,7 @@
 #ifndef HIDFFB_H_
 #define HIDFFB_H_
 
+#include <atomic>
 #include <UsbHidHandler.h>
 #include "ffb_defs.h"
 #include "PersistentStorage.h"
@@ -38,6 +39,7 @@ public:
 	void set_gain(uint8_t gain);
 	
 	void sendStatusReport(uint8_t effect);
+	bool takePendingStatusReport(uint8_t& status_out);
 	void setDirectionEnableMask(uint8_t mask);
 	void updateSamplerate(float newSamplerate);
 
@@ -68,6 +70,8 @@ private:
 	FFB_PIDPool_Feature_Data_t pool_report;
 
 	reportFFB_status_t reportFFBStatus;
+	std::atomic<uint8_t> status_report_byte_{(HID_ACTUATOR_POWER) | (HID_ENABLE_ACTUATORS)};
+	std::atomic<bool> status_report_pending_{false};
 
 	uint8_t axisCount;
 };

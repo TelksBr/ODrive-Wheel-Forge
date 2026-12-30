@@ -102,6 +102,9 @@ static void ffb_enable_cycle_counter() {
     DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
 }
 
+static_assert(std::atomic<bool>::is_always_lock_free,
+              "FFB USB failsafe flag must remain lock-free");
+static std::atomic<bool> s_usb_failsafe_active{false};
 static_assert(std::atomic<osSemaphoreId>::is_always_lock_free,
               "FFB ISR semaphore handle must be published lock-free");
 static std::atomic<osSemaphoreId> s_ffb_tick_sem{nullptr};
@@ -150,13 +153,22 @@ public:
     bool axisInverted_ = false;
     bool ffbInverted_  = false;
 
+    bool isFfbInverted() const override { return ffbInverted_; }
+    bool isAxisInverted() const override { return axisInverted_; }
+
     void setEffectTorque(int32_t torque) override {
-        // Inverse le couple FFB indépendamment de l'axe (axis.ffbinvert)
-        if (ffbInverted_) torque = -torque;
+        // ffbInverted_ é aplicado em EffectsCalculator::calcComponentForce apenas
+        // sobre forças direcionais (Constant/Ramp/Periódicos), nunca invertendo
+        // efeitos condicionais passivos (Spring/Damper/Friction/Inertia).
+
+        // Prioridade de batente eletrônico: em overshoot, o torque do jogo não
+        // pode empurrar para fora contra o soft-lock e anular o endstop.
+        if (endstopTorque_ < 0 && torque > 0) torque = 0;
+        if (endstopTorque_ > 0 && torque < 0) torque = 0;
 
         // EffectsCalculator entrega torque clipado em [-0x7FFF, +0x7FFF].
         // Soma os axis effects calculados em calculateAxisEffects (sempre ativos).
-        int32_t totalTorque = torque + axisEffectTorque_;
+        int32_t totalTorque = torque + axisEffectTorque_ + endstopTorque_;
 
         // Slew limit (max change por ms) — 0 desativa
         if (maxTorqueRate_ > 0) {
@@ -177,7 +189,20 @@ public:
         // value actually emitted, avoiding long recovery after saturation.
         lastTorque_ = totalTorque;
         metrics_.torque = totalTorque;
-        float t = (float)totalTorque / (float)0x7FFF * maxTorque_Nm_ * fxRatio_;
+        float t;
+        if (endstopTorque_ != 0) {
+            // Mantém o endstop firme com escala integral maxTorque_Nm_,
+            // independente de reduções em fxRatio_.
+            const float invMax = 1.0f / (float)0x7FFF;
+            int32_t nonEndstop = totalTorque - endstopTorque_;
+            float t_game = (float)nonEndstop * invMax * maxTorque_Nm_ * fxRatio_;
+            float t_endstop = (float)endstopTorque_ * invMax * maxTorque_Nm_;
+            t = t_game + t_endstop;
+            if (t >  maxTorque_Nm_) t =  maxTorque_Nm_;
+            if (t < -maxTorque_Nm_) t = -maxTorque_Nm_;
+        } else {
+            t = (float)totalTorque / (float)0x7FFF * maxTorque_Nm_ * fxRatio_;
+        }
         pending_torque_ = t;
         s_diag_set_eff_torque.fetch_add(1, std::memory_order_relaxed);
         s_diag_last_torque_int32.store(totalTorque, std::memory_order_relaxed);
@@ -187,6 +212,12 @@ public:
         // Replica Axis::calculateAxisEffects do OpenFFBoard. Soma efeitos
         // sempre-ativos do volante (independentes do FFB do jogo).
         axisEffectTorque_ = 0;
+        endstopTorque_ = 0;
+        // Em failsafe de desconexão/suspensão USB, mantém torque zerado e não
+        // dispara idleSpring nem batente subitamente com o volante fora de centro.
+        if (s_usb_failsafe_active.load(std::memory_order_acquire)) {
+            return;
+        }
 
         // 1. Idle spring — só quando FFB do jogo está OFF
         if (!ffb_on && idleSpring_ != 0) {
@@ -280,7 +311,7 @@ public:
                 float force = spring + damper;
                 if (force >  32767.0f) force =  32767.0f;
                 if (force < -32767.0f) force = -32767.0f;
-                axisEffectTorque_ += (int32_t)force;
+                endstopTorque_ = (int32_t)force;
             }
         }
     }
@@ -300,6 +331,7 @@ public:
         const uint32_t sample_time_us = micros();
         uint32_t elapsed_us = had_previous_speed ? sample_time_us - lastUpdateUs_ : 1000u;
         if (elapsed_us == 0) elapsed_us = 1u;
+        if (elapsed_us > 10000u) elapsed_us = 10000u;
         lastUpdateUs_ = sample_time_us;
         hasLastUpdate_ = true;
         dtSeconds_ = (float)elapsed_us * 0.000001f;
@@ -319,12 +351,11 @@ public:
         float pos_f = degrees * inverseHalfRange_;
         if (pos_f > 1.0f) pos_f = 1.0f;
         if (pos_f < -1.0f) pos_f = -1.0f;
+        const float linear_pos_f = pos_f;
 
-        // Aplica curva exponencial / progressiva (se habilitada) — afeta como pos_scaled_16b
-        // é gerado, dando perfil não-linear (mais sensível no centro ou pontas).
-        // Mantém caminhos exatos baratos para expoentes inteiros comuns; para
-        // expoentes fracionários usa powf, evitando distorcer a resposta perto
-        // do centro com uma aproximação polinomial.
+        // Aplica curva exponencial / progressiva (se habilitada) apenas na saída
+        // HID de direção, mantendo metrics_.pos_scaled_16b linear para que o
+        // sentimento físico de molas (Spring/IdleSpring) não seja distorcido.
         if (expo_ != 0 && exposcale_ > 0) {
             float sign = pos_f >= 0 ? 1.0f : -1.0f;
             float absp = pos_f >= 0 ? pos_f : -pos_f;
@@ -359,8 +390,9 @@ public:
         accelLpf_ += accelAlpha * (raw_accel - accelLpf_);
 
         metrics_.posDegrees = degrees;
-        metrics_.pos_f = pos_f;
-        metrics_.pos_scaled_16b = (int32_t)(pos_f * 32767.0f);
+        metrics_.pos_f = linear_pos_f;
+        metrics_.pos_scaled_16b = (int32_t)(linear_pos_f * 32767.0f);
+        hid_pos_scaled_16b_ = (int32_t)(pos_f * 32767.0f);
         metrics_.speed = new_speed;
         metrics_.accel = accelLpf_;
 
@@ -376,7 +408,7 @@ public:
     }
 
     int32_t getScaledAxisPos() const {
-        return axisInverted_ ? -metrics_.pos_scaled_16b : metrics_.pos_scaled_16b;
+        return axisInverted_ ? -hid_pos_scaled_16b_ : hid_pos_scaled_16b_;
     }
 
     // Publish the torque calculated for the current 1 kHz sample after all
@@ -401,11 +433,15 @@ private:
     uint32_t lastUpdateUs_    = 0;
     bool hasLastUpdate_       = false;
     int32_t axisEffectTorque_ = 0;       // calculado em calculateAxisEffects
+    int32_t endstopTorque_    = 0;       // batente eletrônico separado de fxRatio_
+    int32_t hid_pos_scaled_16b_ = 0;     // posição HID com curva expo aplicada
     int32_t lastTorque_       = 0;       // pra slew rate limit
 
 public:
     void reset_ffb_state() {
         pending_torque_ = 0.0f;
+        axisEffectTorque_ = 0;
+        endstopTorque_ = 0;
         lastTorque_ = 0;
         torqueSlewRemainder_ = 0.0f;
     }
@@ -520,57 +556,64 @@ static void ffb_thread(void *arg) {
         }
 
         if (tud_hid_ready()) {
-            // Phase 4.x — popula buttons + axes extras (RX/RY/RZ/Slider) a partir
-            // dos GPIOs 1-4 configurados em modo button/axis.
-            // reportHID_t é packed; atualize variáveis alinhadas e copie os
-            // valores depois para evitar ponteiros potencialmente desalinhados.
-            uint64_t buttons = 0;
-            int16_t rx = 0, ry = 0, rz = 0, slider = 0;
-            // GPIO scanning can trigger axis.zeroenc!, which acquires the
-            // effect-state mutex itself. Scan before taking that mutex to
-            // avoid recursively locking the non-recursive MutexStandard.
-            gpio_inputs_update_report(&buttons, &rx, &ry, &rz, &slider);
+            uint8_t status_byte = 0;
+            if (s_hidffb && s_hidffb->takePendingStatusReport(status_byte)) {
+                // Single HID IN owner: envia PID Status Report pendente sem
+                // corrida com o gamepad report de 1 kHz.
+                tud_hid_report(HID_ID_STATE, &status_byte, 1);
+            } else {
+                // Phase 4.x — popula buttons + axes extras (RX/RY/RZ/Slider) a partir
+                // dos GPIOs 1-4 configurados em modo button/axis.
+                // reportHID_t é packed; atualize variáveis alinhadas e copie os
+                // valores depois para evitar ponteiros potencialmente desalinhados.
+                uint64_t buttons = 0;
+                int16_t rx = 0, ry = 0, rz = 0, slider = 0;
+                // GPIO scanning can trigger axis.zeroenc!, which acquires the
+                // effect-state mutex itself. Scan before taking that mutex to
+                // avoid recursively locking the non-recursive MutexStandard.
+                gpio_inputs_update_report(&buttons, &rx, &ry, &rz, &slider);
 
-            int16_t axis_position;
-            {
-                EffectsStateGuard axis_report_lock(*s_effects_calc);
-                axis_position = (int16_t)s_axis_raw->getScaledAxisPos();
+                int16_t axis_position;
+                {
+                    EffectsStateGuard axis_report_lock(*s_effects_calc);
+                    axis_position = (int16_t)s_axis_raw->getScaledAxisPos();
+                }
+                reportHID_t<int16_t> rpt;
+                rpt.id = 1;
+                rpt.buttons = 0;
+                rpt.X = axis_position;
+                rpt.buttons = buttons;
+                rpt.RX = rx;
+                rpt.RY = ry;
+                rpt.RZ = rz;
+                rpt.Slider = slider;
+                // Telemetria 1 kHz nos axes não usados (Y, Z, Dial, +VBus/IBus/IBrake):
+                //   Y      = vel_estimate × 1000 (turns/s × 1000, range ±32.767 t/s)
+                //   Z      = Iq_measured × 1000  (A × 1000,       range ±32.767 A)
+                //   Dial   = torque_output × 1000 (Nm × 1000,     range ±32.767 N·m)
+                //   VBus   = vbus_voltage × 100  (V × 100,        range ±327.67 V)
+                //   IBus   = ibus × 100          (A × 100,        range ±327.67 A)
+                //   IBrake = brake_resistor_current × 100 (A × 100, range ±327.67 A)
+                // Clamp pra não wrap em motores/PSUs extremos.
+                auto sat = [](float v) -> int16_t {
+                    if (v >  32.767f) return  32767;
+                    if (v < -32.767f) return -32767;
+                    return (int16_t)(v * 1000.0f);
+                };
+                auto sat100 = [](float v) -> int16_t {
+                    if (v >  327.67f) return  32767;
+                    if (v < -327.67f) return -32767;
+                    return (int16_t)(v * 100.0f);
+                };
+                rpt.Y      = sat(odrive_bridge_get_vel_estimate());
+                rpt.Z      = sat(odrive_bridge_get_iq_measured());
+                rpt.Dial   = sat(odrive_bridge_get_torque_output());
+                rpt.VBus   = sat100(odrive_bridge_get_vbus());
+                rpt.IBus   = sat100(odrive_bridge_get_ibus());
+                rpt.IBrake = sat100(odrive_bridge_get_brake_resistor_current());
+                // report_id=1: tud_hid_report strippa o id; payload = buttons..Slider
+                tud_hid_report(1, ((uint8_t*)&rpt) + 1, sizeof(rpt) - 1);
             }
-            reportHID_t<int16_t> rpt;
-            rpt.id = 1;
-            rpt.buttons = 0;
-            rpt.X = axis_position;
-            rpt.buttons = buttons;
-            rpt.RX = rx;
-            rpt.RY = ry;
-            rpt.RZ = rz;
-            rpt.Slider = slider;
-            // Telemetria 1 kHz nos axes não usados (Y, Z, Dial, +VBus/IBus/IBrake):
-            //   Y      = vel_estimate × 1000 (turns/s × 1000, range ±32.767 t/s)
-            //   Z      = Iq_measured × 1000  (A × 1000,       range ±32.767 A)
-            //   Dial   = torque_output × 1000 (Nm × 1000,     range ±32.767 N·m)
-            //   VBus   = vbus_voltage × 100  (V × 100,        range ±327.67 V)
-            //   IBus   = ibus × 100          (A × 100,        range ±327.67 A)
-            //   IBrake = brake_resistor_current × 100 (A × 100, range ±327.67 A)
-            // Clamp pra não wrap em motores/PSUs extremos.
-            auto sat = [](float v) -> int16_t {
-                if (v >  32.767f) return  32767;
-                if (v < -32.767f) return -32767;
-                return (int16_t)(v * 1000.0f);
-            };
-            auto sat100 = [](float v) -> int16_t {
-                if (v >  327.67f) return  32767;
-                if (v < -327.67f) return -32767;
-                return (int16_t)(v * 100.0f);
-            };
-            rpt.Y      = sat(odrive_bridge_get_vel_estimate());
-            rpt.Z      = sat(odrive_bridge_get_iq_measured());
-            rpt.Dial   = sat(odrive_bridge_get_torque_output());
-            rpt.VBus   = sat100(odrive_bridge_get_vbus());
-            rpt.IBus   = sat100(odrive_bridge_get_ibus());
-            rpt.IBrake = sat100(odrive_bridge_get_brake_resistor_current());
-            // report_id=1: tud_hid_report strippa o id; payload = buttons..Slider
-            tud_hid_report(1, ((uint8_t*)&rpt) + 1, sizeof(rpt) - 1);
         }
 
         const uint32_t loop_cycles = DWT->CYCCNT - loop_start_cycles;
@@ -714,7 +757,7 @@ extern "C" void ffb_task_init(void) {
     ffb_load_axis_params_internal();
     {
         uint16_t mg;
-        if (Flash_Read(0x04F0, &mg, false) && mg != 0xFFFF && mg <= 255) {
+        if (Flash_Read(ADR_FFB_MASTER_GAIN, &mg, false) && mg != 0xFFFF && mg <= 255) {
             s_effects_calc->setGain((uint8_t)mg);
         }
     }
@@ -842,6 +885,7 @@ extern "C" uint16_t usbhid_hidGet_bridge(uint8_t report_id, hid_report_type_t ty
 extern "C" void usbhid_hidOut_bridge(uint8_t report_id, hid_report_type_t type,
                                        const uint8_t *buf, uint16_t size) {
     if (!UsbHidHandler::globalHidHandler) return;
+    s_usb_failsafe_active.store(false, std::memory_order_release);
 
     if (report_id == 0 && size > 0 && type == HID_REPORT_TYPE_OUTPUT) {
         report_id = buf[0];
@@ -876,10 +920,17 @@ extern "C" int ffb_is_active(void) {
     return s_hidffb->getFfbActive() ? 1 : 0;
 }
 
-// Chamado pelo glue TinyUSB quando USB desconecta (tud_umount_cb).
-// Force failsafe: stop_FFB para HidFFB.ffb_active=false, zera pending_torque,
-// e escreve input_torque=0 imediato pra motor não manter torque com USB fora.
+// Chamado pelo glue TinyUSB quando USB reconecta/retoma (tud_mount_cb/tud_resume_cb).
+extern "C" void ffb_on_usb_mount(void) {
+    s_usb_failsafe_active.store(false, std::memory_order_release);
+}
+
+// Chamado pelo glue TinyUSB quando USB desconecta ou suspende (tud_umount_cb /
+// tud_suspend_cb). Force failsafe: stop_FFB para HidFFB.ffb_active=false,
+// suprime idleSpring/axisEffects, zera pending_torque e escreve input_torque=0
+// imediato pra motor não manter torque com USB fora.
 extern "C" void ffb_on_usb_unmount(void) {
+    s_usb_failsafe_active.store(true, std::memory_order_release);
     if (s_effects_calc) {
         EffectsStateGuard effect_output_lock(*s_effects_calc);
         if (s_hidffb)   s_hidffb->stop_FFB();
@@ -953,6 +1004,16 @@ extern "C" int ffb_diag_ffb_active_flag(void) {
     if (!s_effects_calc || !s_hidffb) return 0;
     EffectsStateGuard state_lock(*s_effects_calc);
     return s_hidffb->getFfbActive() ? 1 : 0;
+}
+extern "C" uint32_t ffb_get_hid_rate(void) {
+    if (!s_effects_calc || !s_hidffb) return 0;
+    EffectsStateGuard state_lock(*s_effects_calc);
+    return s_hidffb->getRate();
+}
+extern "C" uint32_t ffb_get_cf_rate(void) {
+    if (!s_effects_calc || !s_hidffb) return 0;
+    EffectsStateGuard state_lock(*s_effects_calc);
+    return s_hidffb->getConstantForceRate();
 }
 extern "C" uint32_t ffb_diag_loop_last_us(void) { return s_ffb_loop_last_us.load(std::memory_order_relaxed); }
 extern "C" uint32_t ffb_diag_loop_max_us(void) { return s_ffb_loop_max_us.load(std::memory_order_relaxed); }
@@ -1159,9 +1220,9 @@ extern "C" void ffb_set_filter_constant_q(int v) {
     if (!s_effects_calc) return;
     EffectsStateGuard state_lock(*s_effects_calc);
     if (v < 1)   v = 1;
-    if (v > 500) v = 500;
-    s_effects_calc->getFilterStructDefault().constant.q = (uint16_t)v;
-    s_effects_calc->getFilterStruct().constant.q = (uint16_t)v;
+    if (v > 127) v = 127;
+    s_effects_calc->getFilterStructDefault().constant.q = (uint8_t)v;
+    s_effects_calc->getFilterStruct().constant.q = (uint8_t)v;
     s_effects_calc->applyFilterChanges();
 }
 
@@ -1188,8 +1249,8 @@ extern "C" void ffb_set_filter_constant_q(int v) {
         if (!s_effects_calc) return;                                           \
         EffectsStateGuard state_lock(*s_effects_calc);                         \
         if (v < 1)   v = 1;                                                    \
-        if (v > 500) v = 500;                                                  \
-        s_effects_calc->getFilterStruct().name.q = (uint16_t)v;                \
+        if (v > 127) v = 127;                                                  \
+        s_effects_calc->getFilterStruct().name.q = (uint8_t)v;                 \
         s_effects_calc->applyFilterChanges();                                  \
     }
 FFB_FILTER_ACCESSORS(friction)
@@ -1227,6 +1288,9 @@ static volatile int s_last_save_errors = 0;
 
 extern "C" int ffb_save_flash(void) {
     if (!s_effects_calc) return 0;
+    // STM32F405 usa Flash single-bank: erase/program congela execução da CPU
+    // (inclusive ISR prio-0 de FOC) por até ~250 ms. Recusa com motor armado.
+    if (odrive_bridge_motor_is_armed()) return 0;
     s_last_save_writes = 0;
     s_last_save_errors = 0;
 
@@ -1279,8 +1343,8 @@ extern "C" int ffb_save_flash(void) {
     s_effects_calc->saveFlash(&master_gain_snapshot); // snapshot curto; flash grava sem mutex FFB
 
     // Master gain (global_gain) — não está no saveFlash do EffectsCalculator.
-    // Endereço 0x04F0 (slot livre da VirtAddVarTab).
-    if (!Flash_Write(0x04F0, (uint16_t)master_gain_snapshot)) s_last_save_errors++;
+    // Registrado em VirtAddVarTab (ADR_FFB_MASTER_GAIN) para sobreviver a page-swap.
+    if (!Flash_Write(ADR_FFB_MASTER_GAIN, (uint16_t)master_gain_snapshot)) s_last_save_errors++;
     s_last_save_writes++;
 
     // Phase 4.x — divisor VBUS (hw config, não axis-specific).
@@ -1366,6 +1430,7 @@ extern "C" int ffb_save_errors(void) { return s_last_save_errors; }
 // Phase 3.5 — diagnóstico EEPROM: write+read um valor conhecido em endereço
 // reservado (0x04F1) e reporta sucesso/falha no nível baixo.
 extern "C" int ffb_eetest(uint16_t want, uint16_t *got_out) {
+    if (odrive_bridge_motor_is_armed()) return 0;
     HAL_FLASH_Unlock();
     __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP    | FLASH_FLAG_OPERR  |
                            FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
@@ -1388,6 +1453,10 @@ extern "C" {
 }
 extern "C" void ffb_eedump(char *buf, int bufsize) {
     if (!buf || bufsize < 96) { if (buf && bufsize > 0) buf[0] = 0; return; }
+    if (odrive_bridge_motor_is_armed()) {
+        snprintf(buf, bufsize, "ERR: motor armed");
+        return;
+    }
     uint16_t p0_pre = *(volatile uint16_t*)PAGE0_BASE_ADDRESS;
     uint16_t p1_pre = *(volatile uint16_t*)PAGE1_BASE_ADDRESS;
 
@@ -1421,6 +1490,10 @@ extern "C" void ffb_eedump(char *buf, int bufsize) {
 // pra diagnóstico.
 extern "C" void ffb_eeformat(char *buf, int bufsize) {
     if (!buf || bufsize < 96) { if (buf && bufsize > 0) buf[0] = 0; return; }
+    if (odrive_bridge_motor_is_armed()) {
+        snprintf(buf, bufsize, "ERR: motor armed");
+        return;
+    }
 
     HAL_FLASH_Unlock();
     __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP    | FLASH_FLAG_OPERR  |

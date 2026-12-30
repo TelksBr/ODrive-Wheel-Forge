@@ -660,13 +660,19 @@ void Encoder::sample_now() {
         } break;
         case MODE_SPI_ABS_MT6835: {
             // Option A: a leitura SPI do MT6835 roda na thread dedicada
-            // (enc_spi_thread, odrive_bridge.cpp), FORA deste ISR prio-0, pra não
-            // estrangular o loop USB/FFB. Aqui NÃO tocamos no SPI; marcamos
-            // pos_updated=true pra o update() usar o pos_abs_ em cache sem contar
-            // COM fail. A thread é sincronizada por semáforo kickado no update()
-            // (8 kHz, atraso constante de ~1 período). A detecção de falha real
-            // (CRC) fica nos contadores da thread (sys.encraw!). PLL interpola a 8 kHz.
-            abs_spi_pos_updated_ = true;
+            // (enc_spi_thread, odrive_bridge.cpp), FORA deste ISR prio-0.
+            // Consome a flag atômica publicada somente em amostras com CRC OK,
+            // mantendo ERROR_ABS_SPI_COM_FAIL ativo caso o encoder desconecte
+            // ou falhe CRC. Durante pausa explícita de program-EEPROM (motor
+            // desarmado), não conta erro.
+            if (mt6835_spi_paused_.load(std::memory_order_acquire)) {
+                abs_spi_pos_updated_ = true;
+            } else if (mt6835_sample_ready_.exchange(false, std::memory_order_acquire)) {
+                pos_abs_ = mt6835_pos_abs_atomic_.load(std::memory_order_relaxed);
+                abs_spi_pos_updated_ = true;
+            } else {
+                abs_spi_pos_updated_ = false;
+            }
         } break;
 
         default: {
@@ -913,6 +919,14 @@ void Encoder::abs_spi_cb(bool success) {
             pos = ((uint32_t)b003 << 13) | ((uint32_t)b004 << 5) | (b005 >> 3);
             mt6835_status_ = b005 & 0x07;  // overspeed / weak-field / undervoltage warnings
             abs_spi_ok_count_++;
+            // Publica atomicamente para o ISR de 8 kHz (sample_now) sem corrida
+            // direta sobre pos_abs_ e abs_spi_pos_updated_.
+            mt6835_pos_abs_atomic_.store(pos, std::memory_order_relaxed);
+            mt6835_sample_ready_.store(true, std::memory_order_release);
+            if (config_.pre_calibrated) {
+                is_ready_ = true;
+            }
+            goto done;
         } break;
 
         default: {

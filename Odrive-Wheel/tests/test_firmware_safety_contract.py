@@ -1619,6 +1619,341 @@ class FirmwareSafetyContractTests(unittest.TestCase):
         report = loop.split("if (tud_hid_ready())", 1)[1]
         self.assertIn("EffectsStateGuard", report.split("s_ffb_loop_samples++", 1)[0])
 
+    # ---- P0 Safety & Critical FFB Fixes (C1..C6) ----
+
+    def test_conditional_effects_never_invert_sign_from_direction_angle(self):
+        component = function_body(self.effects, "float EffectsCalculator::calcComponentForce(")
+        # Passive conditional effects projected onto a 1D axis follow F_x = -k * q * u_x^2,
+        # which is always non-negative in u_x^2. Using signed angle_ratio turns a 0-deg or
+        # 270-deg condition into negative damping / runaway spring.
+        self.assertIn("conditionAngleRatio = angle_ratio * angle_ratio", component)
+        for effect_type, next_type in (
+            ("FFB_EFFECT_SPRING", "FFB_EFFECT_FRICTION"),
+            ("FFB_EFFECT_FRICTION", "FFB_EFFECT_DAMPER"),
+            ("FFB_EFFECT_DAMPER", "FFB_EFFECT_INERTIA"),
+            ("FFB_EFFECT_INERTIA", "default:"),
+        ):
+            with self.subTest(effect=effect_type):
+                branch = component.split(f"case {effect_type}", 1)[1].split(
+                    f"case {next_type}" if next_type != "default:" else "default:", 1
+                )[0]
+                self.assertIn("conditionAngleRatio", branch)
+
+        # Mathematical contract: even if HID direction yields -1.0 (North/West),
+        # restoring force still opposes positive velocity/displacement.
+        for angle_ratio in (-1.0, -0.70710678, 0.0, 0.70710678, 1.0):
+            cond_ratio = angle_ratio * angle_ratio
+            self.assertGreaterEqual(cond_ratio, 0.0)
+            self.assertLessEqual(cond_ratio, 1.0)
+            restoring_torque = -(1000.0 * cond_ratio)
+            self.assertLessEqual(restoring_torque, 0.0)
+
+    def test_ffb_invert_only_flips_directional_effects_and_axis_invert_aligns_spring_center(self):
+        axis_header = (ROOT / "inc" / "Axis.h").read_text(encoding="utf-8")
+        self.assertIn("virtual bool isFfbInverted() const", axis_header)
+        self.assertIn("virtual bool isAxisInverted() const", axis_header)
+
+        setter = self.ffb_task.split("void setEffectTorque(int32_t torque) override", 1)[1].split(
+            "void calculateAxisEffects", 1
+        )[0]
+        # Must NOT negate the combined torque (which includes passive game conditions).
+        self.assertNotIn("if (ffbInverted_) torque = -torque;", setter)
+
+        component = function_body(self.effects, "float EffectsCalculator::calcComponentForce(")
+        directional = component.split("case FFB_EFFECT_SINE:", 1)[1].split("case FFB_EFFECT_SPRING:", 1)[0]
+        self.assertIn("axes[axis]->isFfbInverted()", directional)
+
+        spring = component.split("case FFB_EFFECT_SPRING:", 1)[1].split("case FFB_EFFECT_FRICTION:", 1)[0]
+        self.assertIn("axes[axis]->isAxisInverted()", spring)
+
+        # Physical check: when axisInverted=True, HID pos = -phys_pos.
+        # A game spring centered at cpOffset=+10000 (right in HID) with wheel at phys_pos=0
+        # must push in the physical - direction so HID moves toward +10000.
+        phys_pos = 0.0
+        cp_offset = 10000.0
+        hid_pos = -phys_pos
+        spring_force = (hid_pos - cp_offset) * 1.0  # -10000
+        spring_force = -spring_force  # map back to physical frame -> +10000
+        result_torque = -spring_force  # -10000 -> moves physical toward -, HID toward +10000
+        self.assertLess(result_torque, 0.0)
+
+    def test_usb_suspend_triggers_ffb_failsafe_and_suppresses_idle_spring(self):
+        usb_glue = (ROOT / "src" / "usb_tinyusb_glue.cpp").read_text(encoding="utf-8")
+        suspend_cb = function_body(usb_glue, "void tud_suspend_cb(")
+        mount_cb = function_body(usb_glue, "void tud_mount_cb(")
+        resume_cb = function_body(usb_glue, "void tud_resume_cb(")
+        self.assertIn("ffb_on_usb_unmount()", suspend_cb)
+        self.assertIn("ffb_on_usb_mount()", mount_cb)
+        self.assertIn("ffb_on_usb_mount()", resume_cb)
+
+        unmount = self.ffb_task.split('extern "C" void ffb_on_usb_unmount(void)', 1)[1].split(
+            'extern "C" float ffb_get_pending_torque_nm', 1
+        )[0]
+        self.assertIn("s_usb_failsafe_active.store(true", unmount)
+        self.assertIn('extern "C" void ffb_on_usb_mount(void)', self.ffb_task)
+
+        calc_axis = function_body(self.ffb_task, "void calculateAxisEffects(bool ffb_on) override")
+        self.assertIn("s_usb_failsafe_active.load(", calc_axis)
+
+    def test_mt6835_tracks_fresh_crc_samples_atomically_and_avoids_pause_wrap(self):
+        odrive_root = ROOT.parent / "ODrive-fw-v0.5.6" / "ODrive-fw-v0.5.6" / "Firmware"
+        encoder_hpp = (odrive_root / "MotorControl" / "encoder.hpp").read_text(encoding="utf-8")
+        encoder_cpp = (odrive_root / "MotorControl" / "encoder.cpp").read_text(encoding="utf-8")
+        bridge = (ROOT / "src" / "odrive_bridge.cpp").read_text(encoding="utf-8")
+
+        self.assertIn("std::atomic<uint32_t> mt6835_pos_abs_atomic_", encoder_hpp)
+        self.assertIn("std::atomic<bool> mt6835_sample_ready_", encoder_hpp)
+        self.assertIn("std::atomic<bool> mt6835_spi_paused_", encoder_hpp)
+
+        sample_now = function_body(encoder_cpp, "void Encoder::sample_now()")
+        mt_branch = sample_now.split("case MODE_SPI_ABS_MT6835:", 1)[1].split("default:", 1)[0]
+        self.assertIn("mt6835_sample_ready_.exchange(false", mt_branch)
+        self.assertIn("mt6835_pos_abs_atomic_.load(", mt_branch)
+        self.assertIn("mt6835_spi_paused_.load(", mt_branch)
+
+        enc_thread = function_body(bridge, "static void enc_spi_thread(")
+        self.assertIn("e.mt6835_spi_paused_.load(", enc_thread)
+        prog_ee = function_body(bridge, 'extern "C" int odrive_bridge_mt6835_program_eeprom(')
+        self.assertIn("e.mt6835_spi_paused_.store(true", prog_ee)
+
+    def test_biquad_filter_clamps_q_to_persisted_range_and_bypasses_nyquist_on_all_effects(self):
+        filters_cpp = (ROOT / "src" / "Filters.cpp").read_text(encoding="utf-8")
+        default_ctor = function_body(filters_cpp, "Biquad::Biquad()")
+        self.assertIn("a0 = 1.0f", default_ctor)
+        calc_bq = function_body(filters_cpp, "void Biquad::calcBiquad(")
+        self.assertIn("Fc >= 0.5f", calc_bq)
+        self.assertIn("tanf(", calc_bq)
+        self.assertNotIn("pow(", calc_bq)
+
+        cf_q_setter = function_body(self.ffb_task, 'extern "C" void ffb_set_filter_constant_q(int v)')
+        self.assertIn("if (v > 127) v = 127;", cf_q_setter)
+        self.assertIn("(uint8_t)v", cf_q_setter)
+
+        macro_def = self.ffb_task.split("#define FFB_FILTER_ACCESSORS(name)", 1)[1].split(
+            "#undef FFB_FILTER_ACCESSORS", 1
+        )[0]
+        self.assertIn("if (v > 127) v = 127;", macro_def)
+        self.assertIn("(uint8_t)v", macro_def)
+
+        component = function_body(self.effects, "float EffectsCalculator::calcComponentForce(")
+        for effect_type, next_type in (
+            ("FFB_EFFECT_CONSTANT", "FFB_EFFECT_RAMP"),
+            ("FFB_EFFECT_FRICTION", "FFB_EFFECT_DAMPER"),
+            ("FFB_EFFECT_DAMPER", "FFB_EFFECT_INERTIA"),
+            ("FFB_EFFECT_INERTIA", "default:"),
+        ):
+            with self.subTest(effect=effect_type):
+                branch = component.split(f"case {effect_type}", 1)[1].split(
+                    f"case {next_type}" if next_type != "default:" else "default:", 1
+                )[0]
+                self.assertRegex(branch, r"(?:getFc\(\)|fc)\s*<\s*0\.5f")
+                self.assertNotIn("filter[0]->getFc()", branch)
+
+    def test_flash_eeprom_operations_refuse_execution_while_motor_is_armed(self):
+        for fn_sig in (
+            'extern "C" int ffb_save_flash(void)',
+            'extern "C" int ffb_eetest(uint16_t want, uint16_t *got_out)',
+            'extern "C" void ffb_eedump(char *buf, int bufsize)',
+            'extern "C" void ffb_eeformat(char *buf, int bufsize)',
+        ):
+            with self.subTest(fn=fn_sig):
+                body = function_body(self.ffb_task, fn_sig)
+                armed_check = body.index("odrive_bridge_motor_is_armed()")
+                unlock = body.index("HAL_FLASH_Unlock()")
+                self.assertLess(armed_check, unlock)
+
+    # ---- P1 Latency, Concurrency, Persistence & HID PID Fixes (M1..M8) ----
+
+    def test_usb_task_does_not_sleep_after_events_and_runs_at_ffb_priority(self):
+        usb_glue = (ROOT / "src" / "usb_tinyusb_glue.cpp").read_text(encoding="utf-8")
+        task_body = function_body(usb_glue, "static void usb_tusb_task(")
+        self.assertIn("tud_task_ext(", task_body)
+        self.assertNotIn("osDelay(1)", task_body)
+
+        init_body = function_body(usb_glue, 'extern "C" void MX_USB_DEVICE_Init(void)')
+        self.assertIn("osPriorityAboveNormal", init_body)
+
+    def test_hid_in_reports_are_serialized_to_single_owner_without_dropping_status(self):
+        hid_header = (ROOT / "inc" / "HidFFB.h").read_text(encoding="utf-8")
+        self.assertIn("takePendingStatusReport", hid_header)
+        send_status = function_body(self.hid, "void HidFFB::sendStatusReport(")
+        # Must queue the status byte instead of calling tud_hid_report() from usb_tusb_task.
+        self.assertNotIn("HID_SendReport(", send_status)
+        self.assertIn("status_report_pending_.store(true", send_status)
+
+        ffb_loop = function_body(self.ffb_task, "static void ffb_thread(")
+        self.assertIn("takePendingStatusReport(", ffb_loop)
+        self.assertIn("tud_hid_report(HID_ID_STATE", ffb_loop)
+
+    def test_master_gain_virtual_address_is_in_eeprom_page_transfer_table(self):
+        ee_h = (ROOT / "inc" / "eeprom_addresses.h").read_text(encoding="utf-8")
+        ee_c = (ROOT / "src" / "eeprom_addresses.c").read_text(encoding="utf-8")
+        self.assertIn("#define ADR_FFB_MASTER_GAIN", ee_h)
+        self.assertIn("ADR_FFB_MASTER_GAIN", ee_c)
+        self.assertIn("ADR_FFB_MASTER_GAIN", self.ffb_task)
+        self.assertNotIn("0x04F0", self.ffb_task)
+
+    def test_set_effect_updates_type_before_reconfiguring_filters(self):
+        set_effect = function_body(self.hid, "void HidFFB::set_effect(")
+        type_assign = set_effect.index("effect_p->type = effect->effectType;")
+        filter_call = set_effect.index("set_filters(effect_p);")
+        self.assertLess(type_assign, filter_call)
+
+    def test_friction_feeds_zero_into_biquad_in_deadband_and_handles_asymmetric_zero_saturation(self):
+        component = function_body(self.effects, "float EffectsCalculator::calcComponentForce(")
+        friction = component.split("case FFB_EFFECT_FRICTION:", 1)[1].split("case FFB_EFFECT_DAMPER:", 1)[0]
+        # force_raw must be initialized to 0 before the deadband check, and the
+        # biquad filter call must run AFTER the deadband block closes so z1/z2 decay cleanly.
+        self.assertIn("float force_raw = 0.0f;", friction)
+        self.assertNotIn("fabs (", friction)
+        self.assertIn("posSat == 0 && effect->conditions[con_idx].positiveCoefficient != 0", friction)
+        self.assertIn("negSat == 0 && effect->conditions[con_idx].negativeCoefficient != 0", friction)
+        deadband_block_end = friction.index("force_raw = frictionGain")
+        filter_process = friction.index("effect->filter[axis]->process(force_raw)")
+        # There must be a closing brace of the deadband `if` between force_raw assignment and filter->process.
+        self.assertIn("}", friction[deadband_block_end:filter_process])
+
+    def test_hid_pid_lifecycle_guards_double_free_invalid_op_and_disabled_expiration(self):
+        hid_out = function_body(self.hid, "void HidFFB::hidOut(")
+        blk_free = hid_out.split("case HID_ID_BLKFRREP:", 1)[1].split("default:", 1)[0]
+        self.assertIn("effects[eid - 1].type != FFB_EFFECT_NONE", blk_free)
+
+        ffb_ctrl = function_body(self.hid, "void HidFFB::ffb_control(")
+        stop_all = ffb_ctrl.split("if(cmd & 0x04)", 1)[1].split("if(cmd & 0x08)", 1)[0]
+        self.assertIn("effect.startDelayPending = false;", stop_all)
+        self.assertIn("effect.loopsRemaining = 0;", stop_all)
+
+        eff_op = function_body(self.hid, "void HidFFB::set_effect_operation(")
+        self.assertRegex(eff_op, r"report->state\s*==\s*1\s*\|\|\s*report->state\s*==\s*2")
+
+        calc = function_body(self.effects, "void EffectsCalculator::calculateEffects(")
+        advance = calc.split("auto advanceEffectClock =", 1)[1].split("if(!isActive())", 1)[0]
+        # Finite duration expiration must live inside advanceEffectClock so effects
+        # also expire on schedule while actuators are disabled (not paused).
+        self.assertIn("effect->duration != FFB_EFFECT_DURATION_INFINITE && effect->duration != 0", advance)
+
+    def test_usb_iad_class_and_periodic_physical_max_and_get_report_fallback_are_valid(self):
+        usb_desc = (ROOT / "src" / "usb_descriptors.c").read_text(encoding="utf-8")
+        hid_desc = (ROOT / "inc" / "usb_hid_ffb_desc.h").read_text(encoding="utf-8")
+        self.assertIn(".bDeviceClass       = TUSB_CLASS_MISC", usb_desc)
+
+        get_cb = function_body(usb_desc, "uint16_t tud_hid_get_report_cb(")
+        self.assertIn("CFG_TUD_HID_EP_BUFSIZE", get_cb)
+        self.assertNotIn("reqlen > 8 ? 8", get_cb)
+
+        periodic = hid_desc.split("#define HIDDESC_FFB_SETPERIODICREP", 1)[1].split(
+            "#define HIDDESC_FFB_SETPERIODICREP_SIZE", 1
+        )[0]
+        mag_section = periodic.split("Usage Magnitude", 1)[1].split("Usage Offset", 1)[0]
+        self.assertIn("0x46,0xff, 0x7f", mag_section)
+
+    def test_effects_bounds_stats_clamp_dt_cap_and_live_hid_rates(self):
+        self.assertIn("std::min<uint8_t>(cmd.adr, MAX_AXIS - 1)", self.effects)
+        stats_fn = function_body(self.effects, "void EffectsCalculator::calcStatsEffectType(")
+        self.assertIn("std::min<int32_t>(abs(force), 0x7fff)", stats_fn)
+
+        update = function_body(self.ffb_task, "void update()")
+        self.assertIn("if (elapsed_us > 10000u) elapsed_us = 10000u;", update)
+
+        hidrate_fn = function_body(self.commands, "static int h_main_hidrate(")
+        cfrate_fn = function_body(self.commands, "static int h_main_cfrate(")
+        self.assertIn("ffb_get_hid_rate()", hidrate_fn)
+        self.assertIn("ffb_get_cf_rate()", cfrate_fn)
+
+    # ---- P2 FFB Quality, Feeling, FOC, Endstop & GPIO Improvements (F1..F6) ----
+
+    def test_foc_current_deadband_is_continuous_without_step_discontinuity(self):
+        odrive_root = ROOT.parent / "ODrive-fw-v0.5.6" / "ODrive-fw-v0.5.6" / "Firmware"
+        foc_cpp = (odrive_root / "MotorControl" / "foc.cpp").read_text(encoding="utf-8")
+        foc_fn = function_body(foc_cpp, "FieldOrientedController::get_alpha_beta_output(")
+        self.assertIn("apply_soft_deadband", foc_fn)
+        self.assertNotIn("if (std::abs(Ierr_q) < current_control_deadband_) Ierr_q = 0.0f;", foc_fn)
+
+        def soft_deadband(err, db):
+            if err > db:
+                return err - db
+            if err < -db:
+                return err + db
+            return 0.0
+
+        # Continuous across the boundary: no 0.1 A jump when crossing db=0.1 A.
+        self.assertEqual(soft_deadband(0.099, 0.1), 0.0)
+        self.assertAlmostEqual(soft_deadband(0.101, 0.1), 0.001)
+        self.assertAlmostEqual(soft_deadband(-0.101, 0.1), -0.001)
+
+    def test_electronic_endstop_prioritizes_over_outward_game_ffb_and_ignores_fxratio(self):
+        calc_axis = function_body(self.ffb_task, "void calculateAxisEffects(bool ffb_on) override")
+        setter = function_body(self.ffb_task, "void setEffectTorque(int32_t torque) override")
+        self.assertIn("endstopTorque_ = 0;", calc_axis)
+        self.assertIn("endstopTorque_ = (int32_t)force;", calc_axis)
+        self.assertIn("if (endstopTorque_ < 0 && torque > 0) torque = 0;", setter)
+        self.assertIn("if (endstopTorque_ > 0 && torque < 0) torque = 0;", setter)
+        # Endstop torque stays full-scale even when fxRatio_ is reduced.
+        self.assertIn("endstopTorque_ != 0", setter)
+
+    def test_gpio_buttons_use_debounce_and_pedal_biquad_primes_bumpless_on_first_sample(self):
+        gpio_cpp = (ROOT / "src" / "gpio_inputs.cpp").read_text(encoding="utf-8")
+        proc_cpp = (ROOT / "src" / "gpio_axis_proc.cpp").read_text(encoding="utf-8")
+        self.assertIn("GPIO_DEBOUNCE_TICKS", gpio_cpp)
+        self.assertIn("s_debounced_pressed", gpio_cpp)
+        # Autorange flag queried once per 1 kHz pass, not inside the per-pin loop.
+        update_rpt = function_body(gpio_cpp, 'extern "C" void gpio_inputs_update_report(')
+        for_idx = update_rpt.index("for (int i = 0; i < GPIO_INPUTS_COUNT; i++)")
+        autorange_idx = update_rpt.index("axis_proc_get_autorange_enabled()")
+        self.assertLess(autorange_idx, for_idx)
+
+        filter_raw = function_body(proc_cpp, "uint16_t GpioAxisProcessor::filterRaw(")
+        self.assertIn("filter_primed_[ch]", filter_raw)
+        self.assertIn("filters_[ch].prime(", filter_raw)
+        self.assertIn("+ 0.5f", filter_raw)
+
+    def test_biquad_supports_bumpless_coefficient_updates_and_steady_state_priming(self):
+        filters_h = (ROOT / "inc" / "Filters.h").read_text(encoding="utf-8")
+        filters_cpp = (ROOT / "src" / "Filters.cpp").read_text(encoding="utf-8")
+        self.assertIn("void prime(float value);", filters_h)
+        self.assertIn("bool resetState = true", filters_h)
+        prime_fn = function_body(filters_cpp, "void Biquad::prime(float value)")
+        self.assertIn("z1 = value * (1.0f - a0);", prime_fn)
+        self.assertIn("z2 = value * (a2 - b2);", prime_fn)
+
+        # Updating an existing effect filter in runtime must keep z1/z2 bumpless.
+        set_filters = function_body(self.effects, "void EffectsCalculator::setFilters(")
+        self.assertIn(", false);", set_filters)
+
+        # Steady-state math verification for Transposed Direct Form II lowpass:
+        import math
+        K = math.tan(math.pi * 0.06)
+        Q = 0.5
+        norm = 1.0 / (1.0 + K / Q + K * K)
+        a0 = K * K * norm
+        a1 = 2.0 * a0
+        a2 = a0
+        b1 = 2.0 * (K * K - 1.0) * norm
+        b2 = (1.0 - K / Q + K * K) * norm
+        v = 3500.0
+        z1 = v * (1.0 - a0)
+        z2 = v * (a2 - b2)
+        for _ in range(5):
+            out = v * a0 + z1
+            z1 = v * a1 + z2 - b1 * out
+            z2 = v * a2 - b2 * out
+            self.assertAlmostEqual(out, v, places=5)
+
+    def test_axis_expo_shapes_hid_steering_without_distorting_physical_spring_metrics(self):
+        update = function_body(self.ffb_task, "void update()")
+        get_pos = function_body(self.ffb_task, "int32_t getScaledAxisPos() const")
+        self.assertIn("hid_pos_scaled_16b_", update)
+        self.assertIn("hid_pos_scaled_16b_", get_pos)
+        self.assertIn("metrics_.pos_scaled_16b = (int32_t)(linear_pos_f * 32767.0f);", update)
+
+    def test_square_wave_preserves_float_envelope_precision_and_positive_first_half(self):
+        noncond = function_body(self.effects, "float EffectsCalculator::calcNonConditionEffectForce(")
+        sq_branch = noncond.split("if (effect->type == FFB_EFFECT_SQUARE)", 1)[1].split(
+            "else if (effect->type == FFB_EFFECT_TRIANGLE)", 1
+        )[0]
+        self.assertIn("float sqr = (phase_norm < 0.5f) ? magnitude : -magnitude;", sq_branch)
+        self.assertNotIn("int32_t sqr", sq_branch)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

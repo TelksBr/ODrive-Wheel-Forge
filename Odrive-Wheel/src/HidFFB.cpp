@@ -92,12 +92,23 @@ bool HidFFB::HID_SendReport(uint8_t *report,uint16_t len){
 
 
 /**
- * Sends a status report for a specific effect
+ * Queues a PID status report to be transmitted by the single HID IN owner
+ * (ffb_thread), avoiding concurrent tud_hid_report() access to TinyUSB's
+ * epin_buf and preventing silent drops while the 1 kHz gamepad report is busy.
  */
 void HidFFB::sendStatusReport(uint8_t effect){
 	(void)effect;
 	updateStatusReport();
-	HID_SendReport(reinterpret_cast<uint8_t*>(&this->reportFFBStatus), sizeof(reportFFB_status_t));
+	status_report_byte_.store(this->reportFFBStatus.status, std::memory_order_relaxed);
+	status_report_pending_.store(true, std::memory_order_release);
+}
+
+bool HidFFB::takePendingStatusReport(uint8_t& status_out){
+	if (!status_report_pending_.exchange(false, std::memory_order_acquire)) {
+		return false;
+	}
+	status_out = status_report_byte_.load(std::memory_order_relaxed);
+	return true;
 }
 
 void HidFFB::updateStatusReport(){
@@ -194,13 +205,16 @@ void HidFFB::hidOut(uint8_t report_id, hid_report_type_t report_type, uint8_t co
 		}
 		case HID_ID_BLKFRREP: // Free a block (PID Block Free Report)
 		{
-			// Bug 5: Decrementa used_effects e atualiza ramPoolAvailable para evitar underflow
+			// Bug 5: Decrementa used_effects apenas se o slot estava alocado,
+			// evitando underflow em caso de double-free pelo host.
 			if (bufsize < 1) break;
 			uint8_t eid = report[0];
 			if (eid > 0 && eid <= effects.size()) {
-				effects_calc->free_effect(eid - 1);
-				if (used_effects > 0) {
-					used_effects--;
+				if (effects[eid - 1].type != FFB_EFFECT_NONE) {
+					effects_calc->free_effect(eid - 1);
+					if (used_effects > 0) {
+						used_effects--;
+					}
 				}
 				blockLoad_report.ramPoolAvailable = (effects.size() - used_effects) * sizeof(FFB_Effect);
 			}
@@ -304,6 +318,9 @@ void HidFFB::ffb_control(uint8_t cmd){
 	if(cmd & 0x04){ // Stop All Effects (Bug 6: para todos os efeitos ativos)
 		for(auto& effect : effects){
 			effect.state = 0;
+			effect.startDelayPending = false;
+			effect.loopsRemaining = 0;
+			effect.pauseClockPending = false;
 		}
 	}
 	if(cmd & 0x08){ // Reset
@@ -383,13 +400,14 @@ void HidFFB::set_effect(FFB_SetEffect_t* effect){
 
 	FFB_Effect* effect_p = &effects[index-1];
 
-	if (effect_p->type != effect->effectType){
-		set_filters(effect_p);
-	}
-
+	const bool typeChanged = (effect_p->type != effect->effectType);
 	effect_p->gain = effect->gain;
 	effect_p->type = effect->effectType;
 	effect_p->samplePeriod = effect->samplePeriod;
+
+	if (typeChanged){
+		set_filters(effect_p);
+	}
 
 	bool directionEnable = (effect->enableAxis & this->directionEnableMask);
 	bool overridesCondition = false;
@@ -514,11 +532,12 @@ void HidFFB::set_effect_operation(FFB_EffOp_Data_t* report){
 		effects[id].state = 0; //Stop
 		effects[id].startDelayPending = false;
 		effects[id].loopsRemaining = 0;
+		effects[id].pauseClockPending = false;
 #ifdef DEBUGLOG
 		CommandHandler::logSerialDebug("Stop effect: " + std::to_string(id));
 #endif
 
-	}else{
+	}else if(report->state == 1 || report->state == 2){
 
 		// 1 = start, 2 = start solo
 		if(report->state == 2){
@@ -527,6 +546,9 @@ void HidFFB::set_effect_operation(FFB_EffOp_Data_t* report){
 #endif
 			for(FFB_Effect& effect : effects){
 				effect.state = 0; // Stop all other effects
+				effect.startDelayPending = false;
+				effect.loopsRemaining = 0;
+				effect.pauseClockPending = false;
 			}
 		}
 		if(effects[id].state != 1){
@@ -545,6 +567,8 @@ void HidFFB::set_effect_operation(FFB_EffOp_Data_t* report){
 		effects[id].state = 1; //Start
 		effects[id].pauseClockPending = false;
 		effects_calc->noteEffectStartedWhilePaused(&effects[id], start_tick);
+	} else {
+		return; // Ignore invalid operation code (0 or > 3)
 	}
 	this->effects_calc->logEffectState(effects[id].type,effects[id].state);
 	sendStatusReport(report->effectBlockIndex);

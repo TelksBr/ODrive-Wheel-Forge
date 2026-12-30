@@ -34,6 +34,7 @@ GpioAxisProcessor::GpioAxisProcessor()
     : filter_enabled_(false)
     , autorange_enabled_(false)
     , filter_freq_hz_(DEFAULT_FREQ_HZ)
+    , filter_primed_{false, false, false, false}
 {
 }
 
@@ -49,6 +50,7 @@ void GpioAxisProcessor::setupFilters() {
     if (Fc >= 0.5f)  Fc = 0.49f;
     for (int i = 0; i < AXIS_PROC_CHANNELS; i++) {
         filters_[i].setBiquad(BiquadType::lowpass, Fc, FILTER_Q, 0.0f);
+        filter_primed_[i] = false;
     }
 }
 
@@ -60,10 +62,17 @@ uint16_t GpioAxisProcessor::filterRaw(uint8_t ch, uint16_t raw) {
     if (ch >= AXIS_PROC_CHANNELS) return raw;
     if (!filter_enabled_) return raw;
 
+    if (!filter_primed_[ch]) {
+        // Pre-charge em regime permanente com a 1ª amostra real para não
+        // gerar rampa a partir de 0 (o que corromperia autocal gravando amin=0).
+        filters_[ch].prime((float)raw);
+        filter_primed_[ch] = true;
+    }
+
     float v = filters_[ch].process((float)raw);
     if (v < 0.0f)    v = 0.0f;
     if (v > 4095.0f) v = 4095.0f;
-    return (uint16_t)v;
+    return (uint16_t)(v + 0.5f);
 }
 
 bool GpioAxisProcessor::isFilterEnabled() const {

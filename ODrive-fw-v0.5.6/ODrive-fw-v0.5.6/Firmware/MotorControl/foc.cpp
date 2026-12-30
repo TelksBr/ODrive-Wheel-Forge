@@ -136,23 +136,20 @@ ODriveIntf::MotorIntf::Error FieldOrientedController::get_alpha_beta_output(
         float Ierr_d = Id_setpoint - Id;
         float Ierr_q = Iq_setpoint - Iq;
 
-        // PI error dead-band — Odrive-Wheel local mod.
+        // Continuous soft PI error dead-band — Odrive-Wheel local mod.
         //
-        // Kills idle vibration caused by the PI chasing measurement noise
-        // (ADC LSB ~10 mA + encoder quantization cross-coupling) when the
-        // commanded current is near zero. Below the threshold the proportional
-        // term is forced to 0 and the integrator freezes (because it accumulates
-        // Ierr × Ki × dt — zero Ierr means zero accumulation).
-        //
-        // Outside the band, behaviour is bit-identical to stock — no impact on
-        // dynamic response. Static torque uncertainty introduced is bounded by
-        // (deadband × torque_constant) and is typically a few mNm.
-        //
-        // 0 (default in stock) = disabled. Configured via
-        // motor.config.current_control_deadband, propagated by Motor.
+        // Kills idle vibration from ADC/encoder noise without introducing a
+        // hard step discontinuity at ±current_control_deadband_: error smoothly
+        // ramps from 0 as |Ierr| exceeds the threshold, preserving fine micro-
+        // details around zero torque.
+        auto apply_soft_deadband = [](float err, float db) -> float {
+            if (err > db) return err - db;
+            if (err < -db) return err + db;
+            return 0.0f;
+        };
         if (current_control_deadband_ > 0.0f) {
-            if (std::abs(Ierr_d) < current_control_deadband_) Ierr_d = 0.0f;
-            if (std::abs(Ierr_q) < current_control_deadband_) Ierr_q = 0.0f;
+            Ierr_d = apply_soft_deadband(Ierr_d, current_control_deadband_);
+            Ierr_q = apply_soft_deadband(Ierr_q, current_control_deadband_);
         }
 
         // Apply PI control (V{d,q}_setpoint act as feed-forward terms in this mode)

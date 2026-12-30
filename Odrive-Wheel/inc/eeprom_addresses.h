@@ -89,9 +89,14 @@
 #define ADR_GPIO_AXIS_FLAGS     0x0270
 #define ADR_GPIO_AXIS_FREQ_X10  0x0271
 
-// 47 entradas: 4 system + 7 ffb + 12 axis (10 + 2 ZEROOFS) + 5 odrive
+// Master gain (global_gain do EffectsCalculator) — registrado na VirtAddVarTab
+// para sobreviver a page-swap da EEPROM emulada.
+#define ADR_FFB_MASTER_GAIN     0x04F0
+
+// 48 entradas: 4 system + 7 ffb + 12 axis (10 + 2 ZEROOFS) + 5 odrive
 //             + 15 gpio (5 pinos × 3 campos) + 1 vbus_divider + 2 axis_proc
-#define NB_OF_VAR 47
+//             + 1 master_gain
+#define NB_OF_VAR 48
 extern const uint16_t VirtAddVarTab[NB_OF_VAR];
 
 #endif

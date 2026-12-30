@@ -178,6 +178,9 @@ extern "C" void gpio_inputs_init(void) {
             unpack_cfg(v, &m, &idx, &inv);
             // Sanity: mode válido (0..3 = DISABLED, BUTTON, AXIS, ZEROWHEEL)
             if (m <= GPIO_INPUT_ZEROWHEEL) {
+                if (m == GPIO_INPUT_AXIS && s_pins[i].adc_channel == GPIO_NO_ADC) {
+                    m = GPIO_INPUT_DISABLED;
+                }
                 s_cfg[i].mode = m;
                 s_cfg[i].idx = idx;
                 s_cfg[i].invert = inv;
@@ -246,38 +249,47 @@ extern "C" void gpio_inputs_update_report(uint64_t *buttons,
     GpioConfigGuard guard(s_gpio_cfg_mutex);
     if (!guard) return;
 
-    // Edge detection per-GPIO pra modo ZEROWHEEL.
-    // Inicializa true = "estava solto" → primeira leitura como pressed dispara.
-    // Reset implícito: ao mudar pra outro modo, próximo set_mode chama
-    // apply_pin_mode que não toca aqui, mas a transição de mode no s_cfg
-    // já desliga a lógica do botão. State stale = ok (não dispara duplicado).
-    static bool s_zerowheel_was_high[GPIO_INPUTS_COUNT] = { true, true, true, true, true };
+    // Debounce mecânico por GPIO (12 ms @ 1 kHz) pra evitar double-shift em
+    // borboletas e múltiplos disparos de ZEROWHEEL por bouncing de microswitch.
+    static constexpr uint8_t GPIO_DEBOUNCE_TICKS = 12;
+    static bool s_debounced_pressed[GPIO_INPUTS_COUNT] = { false, false, false, false, false };
+    static uint8_t s_debounce_cnt[GPIO_INPUTS_COUNT] = { 0, 0, 0, 0, 0 };
+    static bool s_zerowheel_was_pressed[GPIO_INPUTS_COUNT] = { false, false, false, false, false };
+
+    const bool autorange_enabled = axis_proc_get_autorange_enabled() != 0;
 
     for (int i = 0; i < GPIO_INPUTS_COUNT; i++) {
         // c eh REFERENCIA mutavel pra permitir autocal escrever em amin/amax
         // diretamente. Antes era const&; o autocal precisa atualizar o estado.
         gpio_cfg_t &c = s_cfg[i];
-        if (c.mode == GPIO_INPUT_BUTTON) {
+        if (c.mode == GPIO_INPUT_BUTTON || c.mode == GPIO_INPUT_ZEROWHEEL) {
             // Botão pra GND com pull-up: pressionado = nível 0.
             // Se invert=1, lógica inversa (active high).
             GPIO_PinState st = HAL_GPIO_ReadPin(s_pins[i].port, s_pins[i].pin);
-            bool pressed = (st == GPIO_PIN_RESET);    // active low default
-            if (c.invert) pressed = !pressed;
-            if (pressed && c.idx < 64) {
-                *buttons |= ((uint64_t)1 << c.idx);
+            bool raw_pressed = (st == GPIO_PIN_RESET);
+            if (c.invert) raw_pressed = !raw_pressed;
+
+            if (raw_pressed != s_debounced_pressed[i]) {
+                if (++s_debounce_cnt[i] >= GPIO_DEBOUNCE_TICKS) {
+                    s_debounced_pressed[i] = raw_pressed;
+                    s_debounce_cnt[i] = 0;
+                }
+            } else {
+                s_debounce_cnt[i] = 0;
             }
-        } else if (c.mode == GPIO_INPUT_ZEROWHEEL) {
-            // Edge detection high→low (botão pressionado pra GND).
-            // Dispara ffb_axis_zeroenc() uma vez na borda, não enquanto segura.
-            // invert=1 inverte (trigger no release em vez do press).
-            GPIO_PinState st = HAL_GPIO_ReadPin(s_pins[i].port, s_pins[i].pin);
-            bool isHigh = (st == GPIO_PIN_SET);
-            bool isHigh_logical = c.invert ? !isHigh : isHigh;
-            // Trigger no edge: estava high (idle, pull-up) → agora low (pressed)
-            if (s_zerowheel_was_high[i] && !isHigh_logical) {
-                ffb_axis_zeroenc();
+
+            if (c.mode == GPIO_INPUT_BUTTON) {
+                if (s_debounced_pressed[i] && c.idx < 64) {
+                    *buttons |= ((uint64_t)1 << c.idx);
+                }
+            } else {
+                // ZEROWHEEL: dispara ffb_axis_zeroenc() uma vez na borda
+                // solto → pressionado já filtrada pelo debounce.
+                if (!s_zerowheel_was_pressed[i] && s_debounced_pressed[i]) {
+                    ffb_axis_zeroenc();
+                }
+                s_zerowheel_was_pressed[i] = s_debounced_pressed[i];
             }
-            s_zerowheel_was_high[i] = isHigh_logical;
         } else if (c.mode == GPIO_INPUT_AXIS) {
             // Defesa: se pino sem ADC chegou aqui (não deveria, set_mode bloqueia),
             // ignora pra não chamar get_adc_relative_voltage_ch com canal inválido.
@@ -300,7 +312,7 @@ extern "C" void gpio_inputs_update_report(uint64_t *buttons,
             // Autocal: atualiza AMIN/AMAX direto em RAM. Quando user
             // clicar Save, persiste em flash via slots ADR_GPIO*_AMIN/AMAX
             // ja existentes. Sem duplicacao de estado.
-            if (axis_proc_get_autorange_enabled()) {
+            if (autorange_enabled) {
                 if (filt < c.amin) c.amin = filt;
                 if (filt > c.amax) c.amax = filt;
             }

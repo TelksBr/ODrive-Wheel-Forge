@@ -361,16 +361,18 @@ static int h_sys_debug(uint8_t, CmdType t, const char*, char *r, size_t s) {
 
 // ======================== main.* (FFB stubs) ================================
 
+extern uint32_t ffb_get_hid_rate(void);
+extern uint32_t ffb_get_cf_rate(void);
 static int h_main_hidrate(uint8_t, CmdType t, const char *v, char *r, size_t s) {
     (void)v;
     if (t != CMD_TYPE_GET && t != CMD_TYPE_SET) return -1;
-    strncpy(r, "1000", s);   // FFB rodando em 1kHz
+    snprintf(r, s, "%lu", (unsigned long)ffb_get_hid_rate());
     return 0;
 }
 static int h_main_cfrate(uint8_t, CmdType t, const char *v, char *r, size_t s) {
     (void)v;
     if (t != CMD_TYPE_GET && t != CMD_TYPE_SET) return -1;
-    strncpy(r, "1000", s);
+    snprintf(r, s, "%lu", (unsigned long)ffb_get_cf_rate());
     return 0;
 }
 extern int ffb_diag_ffb_active_flag(void);

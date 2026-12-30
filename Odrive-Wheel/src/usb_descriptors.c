@@ -24,7 +24,7 @@ static const tusb_desc_device_t desc_device = {
     .bLength            = sizeof(tusb_desc_device_t),
     .bDescriptorType    = TUSB_DESC_DEVICE,
     .bcdUSB             = 0x0200,
-    .bDeviceClass       = TUSB_CLASS_UNSPECIFIED,
+    .bDeviceClass       = TUSB_CLASS_MISC,
     .bDeviceSubClass    = MISC_SUBCLASS_COMMON,
     .bDeviceProtocol    = MISC_PROTOCOL_IAD,
     .bMaxPacketSize0    = CFG_TUD_ENDPOINT0_SIZE,
@@ -146,8 +146,9 @@ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
     (void)instance;
     uint16_t n = usbhid_hidGet_bridge(report_id, report_type, buffer, reqlen);
     if (n == 0) {
-        // Fallback: preenche com zeros pra não STALL (Windows interpreta STALL = erro 10)
-        uint16_t len = reqlen > 8 ? 8 : (reqlen > 0 ? reqlen : 1);
+        // Fallback: preenche com zeros até reqlen (limitado ao EP buffer) pra
+        // não STALL nem truncar GET_REPORT do Input Report ID 1 (30 bytes).
+        uint16_t len = reqlen > CFG_TUD_HID_EP_BUFSIZE ? CFG_TUD_HID_EP_BUFSIZE : (reqlen > 0 ? reqlen : 1);
         for (uint16_t i = 0; i < len; i++) buffer[i] = 0;
         return len;
     }

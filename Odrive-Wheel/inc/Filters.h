@@ -35,12 +35,13 @@ public:
     Biquad(BiquadType type, float Fc, float Q, float peakGainDB);
     ~Biquad();
     float process(float in);
-    void setBiquad(BiquadType type, float Fc, float Q, float peakGain);
+    void prime(float value);
+    void setBiquad(BiquadType type, float Fc, float Q, float peakGain, bool resetState = true);
     void setFc(float Fc); //frequency
     float getFc() const;
     void setQ(float Q);
     float getQ() const;
-    void calcBiquad(void);
+    void calcBiquad(bool resetState = true);
 
 protected:
 

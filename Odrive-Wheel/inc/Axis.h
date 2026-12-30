@@ -27,6 +27,8 @@ public:
     virtual void setEffectTorque(int32_t torque) = 0;
     virtual void calculateAxisEffects(bool ffb_on) = 0;
     virtual metric_t *getMetrics() = 0;
+    virtual bool isFfbInverted() const { return false; }
+    virtual bool isAxisInverted() const { return false; }
 };
 
 #endif

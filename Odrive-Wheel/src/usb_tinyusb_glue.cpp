@@ -46,7 +46,12 @@ static PendingRead pending_cdc_rx{};
 
 static void usb_tusb_task(void* /*ctx*/) {
     for (;;) {
-        tud_task();
+        // Com CFG_TUSB_OS == OPT_OS_FREERTOS, tud_task_ext() bloqueia na fila
+        // FreeRTOS (_usbd_q) até chegar uma IRQ USB (0% busy-wait) e acorda
+        // imediatamente sem sono artificial após cada pacote. Timeout de 1 ms
+        // garante drenagem rápida de CDC RX caso USBD_CDC_ReceivePacket arme
+        // depois que dados já estejam no FIFO.
+        tud_task_ext(1, false);
 
         // Service pending CDC read — if ODrive armed a buffer via
         // USBD_CDC_ReceivePacket and TinyUSB has data, copy and dispatch.
@@ -61,11 +66,6 @@ static void usb_tusb_task(void* /*ctx*/) {
                                       pending_cdc_rx.endpoint_num);
             }
         }
-
-
-        // Yield — tud_task is non-blocking; without a short delay we spin at
-        // 100% CPU. 1 tick (1 ms) is plenty for ASCII throughput.
-        osDelay(1);
     }
 }
 
@@ -214,7 +214,9 @@ extern "C" void MX_USB_DEVICE_Init(void) {
     tusb_init();
 
     // Spin up our task that runs tud_task and fans out RX bytes.
-    osThreadDef(tusbTask, usb_tusb_task, osPriorityNormal, 0,
+    // Prioridade AboveNormal igual à ffb_thread pra pacotes HID OUT do FFB
+    // não sofrerem preempção/jitter atrás de tarefas de baixa prioridade.
+    osThreadDef(tusbTask, usb_tusb_task, osPriorityAboveNormal, 0,
                 2048 / sizeof(StackType_t));
     osThreadCreate(osThread(tusbTask), NULL);
 }
@@ -229,6 +231,8 @@ extern "C" void OTG_FS_IRQHandler(void) {
 
 extern "C" void tud_mount_cb(void) {
     osMessagePut(usb_event_queue, 1, 0);  // connected
+    extern void ffb_on_usb_mount(void);
+    ffb_on_usb_mount();
 }
 
 extern "C" void tud_umount_cb(void) {
@@ -242,10 +246,17 @@ extern "C" void tud_umount_cb(void) {
 extern "C" void tud_suspend_cb(bool remote_wakeup_en) {
     (void)remote_wakeup_en;
     osMessagePut(usb_event_queue, 2, 0);
+    // Com NOVBUSSENS ativo (MKS XDrive Mini), desconectar o cabo USB dispara
+    // USBSUSP (3 ms idle) em vez de GOTGINT_SEDET (tud_umount_cb). Aciona o
+    // mesmo failsafe de torque para não manter Constant Force travado.
+    extern void ffb_on_usb_unmount(void);
+    ffb_on_usb_unmount();
 }
 
 extern "C" void tud_resume_cb(void) {
     osMessagePut(usb_event_queue, 1, 0);
+    extern void ffb_on_usb_mount(void);
+    ffb_on_usb_mount();
 }
 
 // Fires when host drains the CDC IN FIFO — ODrive's "CDC TX done" event.

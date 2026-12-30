@@ -64,6 +64,7 @@ private:
     static constexpr float FILTER_Q = 0.5f;
 
     Biquad filters_[AXIS_PROC_CHANNELS];
+    bool   filter_primed_[AXIS_PROC_CHANNELS];
 };
 
 #endif  // __cplusplus

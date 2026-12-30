@@ -39,9 +39,12 @@ static void enc_spi_thread(void* arg) {
         if (osSemaphoreWait(enc_spi_sem, 100) != osOK)
             continue;
         // Pausa pós Program-EEPROM: datasheet 7.6.6 proíbe QUALQUER operação
-        // SPI por >= 6 s após o comando. sys.mteeprom! arma este tick.
-        if ((int32_t)(osKernelSysTick() - e.mt6835_spi_pause_until_tick_) < 0)
-            continue;
+        // SPI por >= 6 s após o comando. sys.mteeprom! arma este estado.
+        if (e.mt6835_spi_paused_.load(std::memory_order_acquire)) {
+            if ((int32_t)(osKernelSysTick() - e.mt6835_spi_pause_until_tick_) < 0)
+                continue;
+            e.mt6835_spi_paused_.store(false, std::memory_order_release);
+        }
         if (e.mode_ == Encoder::MODE_SPI_ABS_MT6835) {
             e.abs_spi_start_transaction();      // polled read + abs_spi_cb → pos_abs_
         }
@@ -201,11 +204,12 @@ extern "C" int odrive_bridge_mt6835_program_eeprom(void) {
     // Arma a pausa ANTES do comando: nenhuma leitura pode se intrometer
     // entre o comando e o fim da janela de programação.
     e.mt6835_spi_pause_until_tick_ = osKernelSysTick() + 6500;
+    e.mt6835_spi_paused_.store(true, std::memory_order_release);
     // Deixa uma leitura em curso da thread terminar (transação ~5 µs; 2 ticks
     // de margem cobrem qualquer preempção).
     osDelay(2);
     if (!e.mt6835_program_eeprom()) {
-        e.mt6835_spi_pause_until_tick_ = osKernelSysTick();  // comando falhou — despausa
+        e.mt6835_spi_paused_.store(false, std::memory_order_release);  // comando falhou — despausa
         return 0;
     }
     return 1;

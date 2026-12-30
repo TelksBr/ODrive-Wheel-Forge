@@ -245,8 +245,11 @@ public:
 
     // Pausa das leituras de ângulo da thread (ticks osKernelSysTick). Usado
     // pelo program EEPROM: datasheet 7.6.6 proíbe qualquer operação SPI por
-    // >= 6 s após o comando. A thread pula leituras enquanto now < este tick.
+    // >= 6 s após o comando. Flag explícita evita wrap após 24.8 dias de uptime.
     volatile uint32_t mt6835_spi_pause_until_tick_ = 0;
+    std::atomic<bool> mt6835_spi_paused_{false};
+    std::atomic<uint32_t> mt6835_pos_abs_atomic_{0};
+    std::atomic<bool> mt6835_sample_ready_{false};
 
     constexpr float getCoggingRatio(){
         return 1.0f / 3600.0f;
