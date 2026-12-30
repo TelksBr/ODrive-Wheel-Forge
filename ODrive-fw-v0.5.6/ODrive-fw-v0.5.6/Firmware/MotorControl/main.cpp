@@ -254,6 +254,14 @@ void ODrive::erase_configuration(void) {
 
 void ODrive::enter_dfu_mode() {
     if ((hw_version_major_ == 3) && (hw_version_minor_ >= 5)) {
+        safety_critical_disarm_brake_resistor();
+        if (RCC->AHB2ENR & RCC_AHB2ENR_OTGFSEN) {
+            USB_OTG_DeviceTypeDef *USBx_DEV =
+                (USB_OTG_DeviceTypeDef *)(USB_OTG_FS_PERIPH_BASE + USB_OTG_DEVICE_BASE);
+            USBx_DEV->DCTL |= USB_OTG_DCTL_SDIS;
+            USB_OTG_FS->GCCFG &= ~USB_OTG_GCCFG_PWRDWN;
+            __DSB();
+        }
         __asm volatile ("CPSID I\n\t":::"memory"); // disable interrupts
         _reboot_cookie = 0xDEADBEEF;
         NVIC_SystemReset();
@@ -716,10 +724,31 @@ extern "C" void early_start_checks(void) {
     to function correctly. Therefore it's easier to just reset the entire chip. */
     if(_reboot_cookie == 0xDEADBEEF) {
         _reboot_cookie = 0xCAFEFEED;  //Reset bootloader trigger
-        __set_MSP((uintptr_t)&_estack);
+        // Hold USB D+ detached (~500-800ms at 16MHz HSI) so Windows PnP, USB
+        // hubs, and Chromium's UsbServiceWin finish tearing down the old CDC/HID
+        // composite node before the STM32 ROM bootloader enumerates 0483:DF11.
+        for (volatile uint32_t i = 0; i < (16000000UL / 10UL); ++i) {
+            __NOP();
+        }
+        // ST AN2606 clean ROM jump: remap System Memory to 0x00000000, clear
+        // VTOR (set to FLASH_BASE by SystemInit), and atomically switch MSP+PC
+        // from the ROM vector table without touching the stack after MSR MSP.
+        RCC->APB2ENR |= RCC_APB2ENR_SYSCFGEN;
+        (void)RCC->APB2ENR;
+        SYSCFG->MEMRMP = 0x01UL;
+        SCB->VTOR = 0x00000000UL;
+        __DSB();
+        __ISB();
         // http://www.st.com/content/ccc/resource/technical/document/application_note/6a/17/92/02/58/98/45/0c/CD00264379.pdf/files/CD00264379.pdf
-        void (*builtin_bootloader)(void) = (void (*)(void))(*((uint32_t *)0x1FFF0004));
-        builtin_bootloader();
+        uint32_t rom_sp = *((volatile uint32_t *)0x1FFF0000UL);
+        uint32_t rom_pc = *((volatile uint32_t *)0x1FFF0004UL);
+        __asm volatile (
+            "msr msp, %0\n\t"
+            "bx  %1\n\t"
+            :
+            : "r" (rom_sp), "r" (rom_pc)
+            : "memory"
+        );
     }
 
     /* The bootloader might fail to properly clean up after itself,

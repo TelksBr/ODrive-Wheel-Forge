@@ -2093,6 +2093,25 @@ class FirmwareSafetyContractTests(unittest.TestCase):
         self.assertIn("s_effects_calc->saveFlash(&master_gain_snapshot, &fx_errors);", save_ffb)
         self.assertIn("s_last_save_errors += fx_errors;", save_ffb)
 
+    def test_dfu_entry_soft_disconnects_usb_holds_detach_delay_and_remaps_rom(self):
+        odrive_root = ROOT.parent / "ODrive-fw-v0.5.6" / "ODrive-fw-v0.5.6" / "Firmware"
+        main_cpp = (odrive_root / "MotorControl" / "main.cpp").read_text(encoding="utf-8")
+
+        enter_dfu = function_body(main_cpp, "void ODrive::enter_dfu_mode()")
+        self.assertIn("safety_critical_disarm_brake_resistor();", enter_dfu)
+        self.assertIn("USB_OTG_DCTL_SDIS", enter_dfu)
+        self.assertIn("USB_OTG_GCCFG_PWRDWN", enter_dfu)
+        self.assertLess(enter_dfu.index("USB_OTG_DCTL_SDIS"), enter_dfu.index("NVIC_SystemReset()"))
+
+        early = function_body(main_cpp, 'extern "C" void early_start_checks(void)')
+        dfu_branch = early.split("if(_reboot_cookie == 0xDEADBEEF)", 1)[1].split("if(_reboot_cookie != 42)", 1)[0]
+        self.assertIn("__NOP();", dfu_branch)
+        self.assertIn("SYSCFG->MEMRMP = 0x01UL;", dfu_branch)
+        self.assertIn("SCB->VTOR = 0x00000000UL;", dfu_branch)
+        self.assertIn("0x1FFF0000UL", dfu_branch)
+        self.assertIn("0x1FFF0004UL", dfu_branch)
+        self.assertIn("msr msp, %0", dfu_branch)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
